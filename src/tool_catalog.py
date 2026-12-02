@@ -238,6 +238,7 @@ TOOL_CATALOG: dict[str, ToolEntry] = {
     "diagnose_setup": _e("admin"),
     "diagnose_dotnet_setup": _e("admin"),
     "clean_cache": _e("admin"),
+    "list_ghidra_projects": _e("admin"),
     # threat-intel -- VirusTotal
     "vt_lookup": _e("threat-intel", NET),
     "vt_search": _e("threat-intel", NET),

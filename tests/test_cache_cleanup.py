@@ -14,6 +14,7 @@ Tests for the cache cleanup story:
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from unittest.mock import MagicMock
 
@@ -189,6 +190,102 @@ def test_project_name_matches_runner_sanitization(tmp_path):
     assert cache._get_project_name("/tmp/foo bar.dll") == "foo_bar"
     assert cache._get_project_name("/tmp/-leading.exe") == "proj_-leading"
     assert cache._get_project_name("/tmp/normal.elf") == "normal"
+
+
+# list_projects / index
+
+
+def test_list_projects_reports_owner_metadata(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    binary = _binary(tmp_path)
+    cache = _cache(cache_dir)
+    name = "bin_deadbeef"
+    _make_project_artifacts(cache_dir, name)
+    assert cache.write_project_state(name, str(binary), binary.name, True)
+
+    [entry] = cache.list_projects()
+
+    assert entry["project_name"] == name
+    assert entry["status"] == "ready"
+    assert entry["binary_path"] == str(binary.resolve())
+    assert entry["program_name"] == binary.name
+    assert entry["analyzed"] is True
+    assert entry["gpr_exists"] is True
+    assert entry["rep_exists"] is True
+    assert entry["size_bytes"] > 0
+    assert entry["project_path"].endswith(f"{name}.gpr")
+    # write_project_state refreshes the index for GUI users.
+    index = json.loads((cache_dir / "ghidra_projects" / "index.json").read_text())
+    assert [p["project_name"] for p in index["projects"]] == [name]
+
+
+def test_list_projects_flags_unowned_and_incomplete(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    cache = _cache(cache_dir)
+    _make_project_artifacts(cache_dir, "legacy")
+    (cache_dir / "ghidra_projects" / "half.gpr").write_text("")
+
+    by_name = {p["project_name"]: p for p in cache.list_projects()}
+
+    assert by_name["legacy"]["status"] == "no-owner-record"
+    assert by_name["legacy"]["binary_path"] is None
+    assert by_name["half"]["status"] == "incomplete"
+
+
+def test_list_projects_marks_imported_without_analysis(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    binary = _binary(tmp_path)
+    cache = _cache(cache_dir)
+    name = "shallow_deadbeef"
+    _make_project_artifacts(cache_dir, name)
+    cache.write_project_state(name, str(binary), binary.name, analyzed=False)
+
+    [entry] = cache.list_projects()
+
+    assert entry["status"] == "imported-not-analyzed"
+
+
+def test_invalidate_refreshes_project_index(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    binary = _binary(tmp_path)
+    cache = _cache(cache_dir)
+    name = cache.project_name_for(str(binary))
+    _make_project_artifacts(cache_dir, name)
+    cache.write_project_state(name, str(binary), binary.name, True)
+    index_path = cache_dir / "ghidra_projects" / "index.json"
+    assert json.loads(index_path.read_text())["projects"]
+
+    cache.invalidate(str(binary), include_project=True)
+
+    assert json.loads(index_path.read_text())["projects"] == []
+
+
+def test_list_projects_sorted_newest_import_first(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    cache = _cache(cache_dir)
+    older = _binary(tmp_path, "older.bin")
+    newer = _binary(tmp_path, "newer.bin")
+    for name, binary, imported_at in (
+        ("older_deadbeef", older, 100.0),
+        ("newer_deadbeef", newer, 200.0),
+    ):
+        _make_project_artifacts(cache_dir, name)
+        state_path = cache_dir / "ghidra_projects" / f"{name}.owner.json"
+        state_path.write_text(json.dumps({
+            "project_name": name,
+            "binary_path": str(binary),
+            "analyzed": True,
+            "imported_at": imported_at,
+        }))
+
+    assert [p["project_name"] for p in cache.list_projects()] == [
+        "newer_deadbeef", "older_deadbeef",
+    ]
 
 
 # clean_cache MCP tool
@@ -394,3 +491,50 @@ def test_cache_size_counts_the_coverage_lock_files(tmp_path):
     (cache_dir / ".deadbeef.coverage.lock").write_bytes(b"x" * 16)
 
     assert cache.get_cache_size() == before + 16
+
+
+# list_ghidra_projects MCP tool
+
+
+def _ready_project(server_module, cache_dir, binary):
+    name = server_module.cache.project_name_for(str(binary))
+    _make_project_artifacts(cache_dir, name)
+    server_module.cache.write_project_state(name, str(binary), binary.name, True)
+    return name
+
+
+def test_list_ghidra_projects_prints_openable_gpr_path(
+    server_with_temp_cache, tmp_path
+):
+    server_module, cache_dir = server_with_temp_cache
+    binary = _binary(tmp_path)
+    name = _ready_project(server_module, cache_dir, binary)
+
+    result = server_module.list_ghidra_projects()
+
+    assert "Ghidra projects (1)" in result
+    assert f"`{name}`" in result
+    assert f"`{cache_dir / 'ghidra_projects' / (name + '.gpr')}`" in result
+    assert "ready" in result
+    assert "File -> Open Project" in result
+
+
+def test_list_ghidra_projects_filters_by_binary_name(
+    server_with_temp_cache, tmp_path
+):
+    server_module, cache_dir = server_with_temp_cache
+    binary = _binary(tmp_path, "needle.bin")
+    _ready_project(server_module, cache_dir, binary)
+
+    assert "needle" in server_module.list_ghidra_projects(name_filter="NEEDLE")
+    assert "No Ghidra projects found" in server_module.list_ghidra_projects(
+        name_filter="absent"
+    )
+
+
+def test_list_ghidra_projects_reports_empty_cache(server_with_temp_cache):
+    server_module, _ = server_with_temp_cache
+
+    result = server_module.list_ghidra_projects()
+
+    assert "No Ghidra projects found" in result

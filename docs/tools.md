@@ -10,13 +10,13 @@ FastMCP tags and checked in at [`tool-catalog.json`](tool-catalog.json)
 (regenerate with `python -m src.tool_catalog`). Gate on the `code-output` facet
 if you need to know which calls put decompiled code in front of the model.
 
-## Capabilities (166 tools)
+## Capabilities (167 tools)
 
 | Group | Tools |
 |-------|-------|
 | [Static Analysis (Ghidra)](#static-analysis-ghidra---20-tools) | 20 |
 | [Python & Encoding Utilities](#python--encoding-utilities---7-tools) | 7 |
-| [Sessions & Server Utilities](#sessions--server-utilities---15-tools) | 15 |
+| [Sessions & Server Utilities](#sessions--server-utilities---16-tools) | 16 |
 | [Dynamic Analysis (x64dbg)](#dynamic-analysis-x64dbg---16-tools) | 16 |
 | [Kernel Debugging (WinDbg)](#kernel-debugging-windbg---33-tools) | 33 |
 | [.NET Analysis (ILSpyCmd)](#net-analysis-ilspycmd---7-tools) | 7 |
@@ -39,11 +39,11 @@ Python bytecode (`.pyc`) analysis, PyInstaller and py2exe packer detection and
 extraction, packed-archive listing, XOR key recovery and decryption, and Base64
 file decoding.
 
-### Sessions & Server Utilities - 15 tools
+### Sessions & Server Utilities - 16 tools
 
 Persistent analysis sessions (create, save, load, list, delete, summarise,
-relate), analyst notes, auto-session configuration, cache cleanup, and a setup
-diagnostic.
+relate), analyst notes, auto-session configuration, cache cleanup, Ghidra
+project listing for the GUI, and a setup diagnostic.
 
 ### Dynamic Analysis (x64dbg) - 16 tools
 

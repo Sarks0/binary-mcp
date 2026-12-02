@@ -32,6 +32,25 @@ logger = logging.getLogger(__name__)
 # "_<hash8>" discriminator so the clamp can never remove it.
 _PROJECT_NAME_MAX = 100
 
+
+def sanitize_project_name(name: str) -> str:
+    """Normalise a project name the way Ghidra's file layout requires.
+
+    Ghidra writes ``<name>.gpr`` / ``<name>.rep`` / ``<name>.lock``, so a name
+    has to survive being concatenated with those suffixes: characters outside
+    ``[A-Za-z0-9_-]`` become ``_``, a leading ``-`` would be read as a flag by
+    ``analyzeHeadless`` and is prefixed, and the result is clamped to leave
+    room for the suffixes inside the filesystem's 255-byte component limit.
+    The clamp is derived from the caller's request, so this is shared by the
+    runner, ``project_name_for`` and the explicit override instead of being
+    copied into each.
+    """
+    name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name.strip())
+    if name.startswith('-'):
+        name = f"proj_{name}"
+    return name[:_PROJECT_NAME_MAX]
+
+
 # How long a memoized binary hash may be trusted. Short enough that a rebuild
 # is never served a stale digest, long enough to collapse the many hashes a
 # single analysis performs. See ProjectCache._get_binary_hash.
@@ -45,6 +64,7 @@ _SIDECAR_SUFFIXES = (
     ".notes.json",
     ".coverage.json",
     ".fnhash.json",
+    ".project.json",
 )
 
 
@@ -531,6 +551,78 @@ class ProjectCache:
         # name no cleanup path knows about.
         return f"{base[:_PROJECT_NAME_MAX - 9]}_{digest}"
 
+    def _project_name_path(self, binary_path: str) -> Path:
+        """Side-car recording the project name a binary actually used.
+
+        Separate from ``<hash>.meta.json`` because that file is rewritten by
+        every ``save_cached`` (rename_function and friends) and removed by
+        ``invalidate``; the mapping has to outlive both so a targeted
+        decompile after a re-analysis still finds a project created under an
+        explicit name.
+        """
+        return self.cache_dir / f"{self._get_binary_hash(binary_path)}.project.json"
+
+    def read_project_name(self, binary_path: str) -> str | None:
+        """The project name previously used for ``binary_path``, if any."""
+        try:
+            payload = json.loads(
+                self._project_name_path(binary_path).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+        name = payload.get("project_name") if isinstance(payload, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return None
+        return sanitize_project_name(name)
+
+    def remember_project_name(self, binary_path: str, project_name: str) -> bool:
+        """Persist the project name chosen for a binary. Best-effort."""
+        try:
+            name = sanitize_project_name(project_name)
+            payload = {
+                "version": 1,
+                "project_name": name,
+                "binary_hash": self._get_binary_hash(binary_path),
+                "binary_path": str(Path(binary_path).resolve()),
+                "updated_at": time.time(),
+            }
+            path = self._project_name_path(binary_path)
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            tmp.replace(path)
+            return True
+        except Exception as e:
+            logger.warning(f"Could not persist project name for {binary_path}: {e}")
+            return False
+
+    def resolve_project_name(
+        self, binary_path: str, override: str | None = None
+    ) -> str:
+        """Name of the Ghidra project this binary should use.
+
+        Resolution order: an explicit ``override`` (sanitised, refused when it
+        carries no letter or digit), the name persisted by an earlier run, then
+        the content-keyed default. Persisting the explicit choice is what lets
+        a later targeted decompile reuse the project without being handed the
+        name again.
+
+        Raises:
+            ValueError: ``override`` sanitises to something with no
+                alphanumeric character (e.g. ``"///"``).
+        """
+        if override is not None:
+            name = sanitize_project_name(str(override))
+            if not any(ch.isalnum() for ch in name):
+                raise ValueError(
+                    "project_name must contain at least one letter or digit"
+                )
+            return name
+        stored = self.read_project_name(binary_path)
+        if stored:
+            return stored
+        return self.project_name_for(binary_path)
+
     def _ghidra_project_paths(self, project_name: str) -> list[Path]:
         """Return the .gpr / .lock / .rep / .owner.json paths for a project."""
         project_dir = self.cache_dir / "ghidra_projects"
@@ -608,6 +700,12 @@ class ProjectCache:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
             tmp.replace(state_path)
+            # Remember the name for later targeted runs, which are not handed
+            # the explicit override. Both helpers swallow their own failures.
+            self.remember_project_name(binary_path, project_name)
+            # Keep ghidra_projects/index.json current for anyone opening the
+            # project in the Ghidra GUI.
+            self.refresh_project_index()
             return True
         except Exception as e:
             logger.warning(f"Could not write project state for {project_name}: {e}")
@@ -623,6 +721,129 @@ class ProjectCache:
             self._project_state_path(project_name).unlink(missing_ok=True)
         except OSError as e:
             logger.debug(f"Could not clear project state for {project_name}: {e}")
+
+    def list_projects(self) -> list[dict]:
+        """Describe every Ghidra project on disk, newest import first.
+
+        Built from the project directory and the ``.owner.json`` side-cars,
+        never from the binaries themselves: hashing each binary would touch
+        paths the caller may no longer have, and the owner record already
+        carries what a listing needs.
+
+        Status is one of:
+
+        - ``ready``: ``.gpr`` and ``.rep`` present, owner record says analyzed.
+        - ``imported-not-analyzed``: imported with ``-noanalysis``.
+        - ``no-owner-record``: legacy or half-created project; reuse will
+          decline it and import again.
+        - ``incomplete``: missing the ``.gpr`` or the ``.rep`` directory.
+        """
+        project_dir = self.cache_dir / "ghidra_projects"
+        if not project_dir.is_dir():
+            return []
+
+        names: set[str] = set()
+        try:
+            names.update(path.stem for path in project_dir.glob("*.gpr"))
+            names.update(
+                child.name[:-4] for child in project_dir.iterdir()
+                if child.is_dir() and child.name.endswith(".rep")
+            )
+        except OSError as e:
+            logger.warning(f"Could not enumerate Ghidra projects in {project_dir}: {e}")
+            return []
+
+        projects = []
+        for name in names:
+            gpr = project_dir / f"{name}.gpr"
+            rep = project_dir / f"{name}.rep"
+            gpr_exists = gpr.is_file()
+            rep_exists = rep.is_dir()
+            owner = self.read_project_state(name) or {}
+
+            if not gpr_exists or not rep_exists:
+                status = "incomplete"
+            elif not owner:
+                status = "no-owner-record"
+            elif not owner.get("analyzed"):
+                status = "imported-not-analyzed"
+            else:
+                status = "ready"
+
+            size_bytes = 0
+            if gpr_exists:
+                try:
+                    size_bytes += gpr.stat().st_size
+                except OSError:
+                    pass
+            if rep_exists:
+                size_bytes += self._dir_size_bytes(rep)
+
+            projects.append({
+                "project_name": name,
+                "project_path": str(gpr),
+                "status": status,
+                "binary_path": owner.get("binary_path"),
+                "binary_hash": owner.get("binary_hash"),
+                "program_name": owner.get("program_name"),
+                "analyzed": owner.get("analyzed"),
+                "pdb_applied": owner.get("pdb_applied", False),
+                "imported_at": owner.get("imported_at"),
+                "gpr_exists": gpr_exists,
+                "rep_exists": rep_exists,
+                "size_bytes": size_bytes,
+            })
+
+        projects.sort(
+            key=lambda p: (
+                p["imported_at"] is None,
+                -(p["imported_at"] or 0.0),
+                p["project_name"],
+            )
+        )
+        return projects
+
+    @staticmethod
+    def _dir_size_bytes(path: Path) -> int:
+        """Stat-only size of everything under ``path``; 0 when unreadable."""
+        total = 0
+        try:
+            for entry in path.rglob("*"):
+                try:
+                    if entry.is_file():
+                        total += entry.stat().st_size
+                except OSError:
+                    continue
+        except OSError:
+            return total
+        return total
+
+    def refresh_project_index(self) -> dict | None:
+        """Rewrite ``ghidra_projects/index.json`` from the on-disk state.
+
+        Best-effort by design: the index exists so a human can find the
+        ``.gpr`` to open in the Ghidra GUI, never as an input to reuse. A
+        write failure is logged and returns ``None`` rather than failing the
+        import that triggered it.
+        """
+        try:
+            project_dir = self.cache_dir / "ghidra_projects"
+            project_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "generated_at": time.time(),
+                "project_dir": str(project_dir),
+                "projects": self.list_projects(),
+            }
+            path = project_dir / "index.json"
+            tmp = project_dir / f".index.json.{uuid.uuid4().hex}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            tmp.replace(path)
+            return payload
+        except Exception as e:
+            logger.warning(f"Could not refresh Ghidra project index: {e}")
+            return None
 
     def _drop_ghidra_project(self, project_name: str) -> int:
         """Remove a binary's Ghidra project artifacts.
@@ -651,6 +872,10 @@ class ProjectCache:
         ``force_reanalyze`` or ``load_pdb`` rebuild. Use :meth:`clear_all`
         for an explicit full wipe.
 
+        The project-name side-car (``<hash>.project.json``) is preserved for
+        the same reason: a rebuild must land in the same Ghidra project,
+        explicit name included. ``include_project=True`` drops it too.
+
         The opcode-hash side-car (``<hash>.fnhash.json``) is preserved too,
         and safely: it is keyed on this same content hash, so the bytes it
         hashed cannot have changed, and each entry carries a guard over its
@@ -669,6 +894,7 @@ class ProjectCache:
         """
         try:
             binary_hash = self._get_binary_hash(binary_path)
+            stored_name = self.read_project_name(binary_path)
             paths = [
                 self._get_cache_path_gz(binary_hash),
                 self._get_cache_path_legacy(binary_hash),
@@ -681,15 +907,21 @@ class ProjectCache:
                     p.unlink()
 
             if include_project:
-                # Drop both the content-keyed project and any legacy
-                # stem-only one left by an install that predates project
-                # reuse -- otherwise "discard the Ghidra project state"
-                # silently leaves half of it behind.
-                for name in {
+                # Drop the content-keyed project, any legacy stem-only one
+                # left by an install that predates project reuse, and the
+                # explicit name remembered for this binary -- otherwise
+                # "discard the Ghidra project state" silently leaves half of
+                # it behind.
+                names = {
                     self.project_name_for(binary_path),
                     self._get_project_name(binary_path),
-                }:
+                }
+                if stored_name:
+                    names.add(stored_name)
+                for name in names:
                     self._drop_ghidra_project(name)
+                self._project_name_path(binary_path).unlink(missing_ok=True)
+                self.refresh_project_index()
 
             logger.info(f"Invalidated cache for {binary_path}")
             return True

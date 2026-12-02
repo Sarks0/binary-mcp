@@ -130,6 +130,71 @@ class TestProjectNaming:
         assert not (pdir / f"{legacy}.gpr").exists()
 
 
+class TestExplicitProjectName:
+    """analyze_binary(project_name=...) and its persistence."""
+
+    def test_override_sanitises_and_is_remembered(self, tmp_path):
+        cache_obj = _cache(tmp_path)
+        binary = tmp_path / "target.dll"
+        binary.write_bytes(b"MZ" + b"\x00" * 64)
+
+        name = cache_obj.resolve_project_name(str(binary), " My.Project ")
+        assert name == "My_Project"
+
+        assert cache_obj.remember_project_name(str(binary), name)
+        # A later targeted decompile is not handed the name again.
+        assert cache_obj.resolve_project_name(str(binary)) == "My_Project"
+
+    def test_override_without_an_alphanumeric_is_rejected(self, tmp_path):
+        cache_obj = _cache(tmp_path)
+        binary = tmp_path / "target.dll"
+        binary.write_bytes(b"MZ" + b"\x00" * 64)
+
+        with pytest.raises(ValueError, match="letter or digit"):
+            cache_obj.resolve_project_name(str(binary), "///")
+
+    def test_derived_name_is_used_without_an_override(self, tmp_path):
+        cache_obj = _cache(tmp_path)
+        binary = tmp_path / "target.dll"
+        binary.write_bytes(b"MZ" + b"\x00" * 64)
+
+        assert cache_obj.resolve_project_name(str(binary)) == (
+            cache_obj.project_name_for(str(binary))
+        )
+
+    def test_invalidate_keeps_the_name_mapping(self, tmp_path):
+        cache_obj = _cache(tmp_path)
+        binary = tmp_path / "target.dll"
+        binary.write_bytes(b"MZ" + b"\x00" * 64)
+        _make_project(cache_obj, "named_project")
+        cache_obj.write_project_state(
+            "named_project", str(binary), program_name="target.dll", analyzed=True
+        )
+        sidecar = cache_obj._project_name_path(str(binary))
+        assert sidecar.exists()
+
+        cache_obj.invalidate(str(binary))
+
+        # The cache is gone, but a rebuild must land in the same project.
+        assert sidecar.exists()
+        assert cache_obj.resolve_project_name(str(binary)) == "named_project"
+
+    def test_invalidate_with_project_drops_the_override(self, tmp_path):
+        cache_obj = _cache(tmp_path)
+        binary = tmp_path / "target.dll"
+        binary.write_bytes(b"MZ" + b"\x00" * 64)
+        _make_project(cache_obj, "named_project")
+        cache_obj.write_project_state(
+            "named_project", str(binary), program_name="target.dll", analyzed=True
+        )
+        sidecar = cache_obj._project_name_path(str(binary))
+
+        cache_obj.invalidate(str(binary), include_project=True)
+
+        assert not sidecar.exists()
+        assert not cache_obj.project_exists("named_project")
+
+
 class TestProjectState:
     def test_round_trip(self, tmp_path):
         cache_obj = _cache(tmp_path)
@@ -156,6 +221,103 @@ class TestProjectState:
         assert not cache_obj.project_exists("half")
         (pdir / "half.rep").mkdir()
         assert cache_obj.project_exists("half")
+
+
+class TestExplicitProjectNameOnAnalysis:
+    """The override is refused when the slot belongs to someone else."""
+
+    def _seed(self, tmp_path, monkeypatch, server_module):
+        cache_obj = _cache(tmp_path)
+        monkeypatch.setattr(server_module, "cache", cache_obj)
+        monkeypatch.setattr(server_module, "get_allowed_dirs", lambda: [tmp_path])
+        binary = tmp_path / "target.dll"
+        binary.write_bytes(b"MZ" + b"\x00" * 64)
+        return cache_obj, binary
+
+    def test_project_owned_by_another_binary_is_refused(
+        self, tmp_path, monkeypatch, server_module
+    ):
+        from src.utils.security import UserFacingError
+
+        cache_obj, binary = self._seed(tmp_path, monkeypatch, server_module)
+        other = tmp_path / "other.dll"
+        other.write_bytes(b"MZ" + b"\xff" * 64)
+        _make_project(cache_obj, "shared_name")
+        cache_obj.write_project_state(
+            "shared_name", str(other), program_name="other.dll", analyzed=True
+        )
+
+        with pytest.raises(UserFacingError, match="different binary"):
+            server_module.get_analysis_context(
+                str(binary), project_name="shared_name"
+            )
+
+    def test_unowned_project_is_not_overwritten(
+        self, tmp_path, monkeypatch, server_module
+    ):
+        from src.utils.security import UserFacingError
+
+        cache_obj, binary = self._seed(tmp_path, monkeypatch, server_module)
+        _make_project(cache_obj, "manual_project")
+
+        with pytest.raises(UserFacingError, match="no owner record"):
+            server_module.get_analysis_context(
+                str(binary), project_name="manual_project"
+            )
+
+    def test_our_own_interrupted_import_may_retry(
+        self, tmp_path, monkeypatch, server_module
+    ):
+        cache_obj, binary = self._seed(tmp_path, monkeypatch, server_module)
+        _make_project(cache_obj, "named_project")
+        assert cache_obj.remember_project_name(str(binary), "named_project")
+
+        class _ReachedDecisionError(Exception):
+            pass
+
+        def _stop(*args, **kwargs):
+            raise _ReachedDecisionError
+
+        monkeypatch.setattr(server_module, "_project_reuse_decision", _stop)
+        with pytest.raises(_ReachedDecisionError):
+            server_module.get_analysis_context(
+                str(binary), project_name="named_project"
+            )
+
+    def test_override_uses_a_project_scoped_lock(
+        self, tmp_path, monkeypatch, server_module
+    ):
+        cache_obj, binary = self._seed(tmp_path, monkeypatch, server_module)
+        seen = {}
+
+        class _StopAtLockError(Exception):
+            pass
+
+        @contextlib.contextmanager
+        def _record_lock(cache_dir, path, lock_key=None, wait_seconds=None):
+            seen["key"] = lock_key
+            raise _StopAtLockError
+
+        monkeypatch.setattr(server_module, "_delta_run_lock", _record_lock)
+
+        with pytest.raises(_StopAtLockError):
+            server_module.get_analysis_context(str(binary), project_name="Named")
+        assert seen["key"] == "Named"
+
+        with pytest.raises(_StopAtLockError):
+            server_module.get_analysis_context(str(binary))
+        assert seen["key"] == cache_obj._get_project_name(str(binary))
+
+    def test_unusable_override_is_reported_by_analyze_binary(
+        self, tmp_path, monkeypatch, server_module
+    ):
+        _, binary = self._seed(tmp_path, monkeypatch, server_module)
+
+        result = server_module.analyze_binary(
+            str(binary), project_name="///", skip_compatibility_check=True
+        )
+
+        assert result.startswith("Error: project_name must contain")
 
 
 class TestReuseDecision:

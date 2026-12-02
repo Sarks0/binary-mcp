@@ -78,6 +78,36 @@ Separate projects mean both sides stay warm.
 Projects created by an older install (stem-named, no owner record) are never
 reused; they are still cleaned up by `clean_cache(include_ghidra_projects=True)`.
 
+### Finding a project for the Ghidra GUI
+
+The name is derived, not random: `<stem>_<hash8>`. To open the same project
+manually, call `list_ghidra_projects`; it prints each project's name, status,
+binary, size and the exact `.gpr` path, newest import first. `name_filter`
+matches a substring against the project name, program name and binary path.
+
+The same listing is written to `ghidra_projects/index.json` after every
+successful import, so it can be read without calling a tool.
+
+### Naming a project explicitly
+
+`analyze_binary(project_name="mpengine")` (and `load_pdb(project_name=...)`)
+overrides the derived name. The sanitised name is remembered in
+`<hash>.project.json`, so later targeted decompiles and PDB rebuilds reuse the
+same project without being handed the name again. That side-car survives
+`invalidate`; `clean_cache(binary_path=..., include_ghidra_projects=True)`
+removes it along with the project.
+
+The name applies at import. On a warm cache, pass `force_reanalyze=True` to
+use it now. A name whose owner record names a different binary, or an unowned
+project under that name, is refused rather than overwritten.
+
+Open the `.gpr` with **File -> Open Project** in the Ghidra GUI. Do not open
+the same project there while a binary-mcp run is using that binary: Ghidra
+takes a project lock, and a failed headless run releases the lock file.
+Renaming the project on disk is not supported: `project_exists`, the owner
+record and the reuse lock are all keyed on the derived name, so the next run
+would import a second copy.
+
 ## Targeted decompiles
 
 Ghidra is now told exactly which entry points to process, via

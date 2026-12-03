@@ -308,6 +308,43 @@ class TestExplicitProjectNameOnAnalysis:
             server_module.get_analysis_context(str(binary))
         assert seen["key"] == cache_obj._get_project_name(str(binary))
 
+    def test_owner_record_without_a_hash_is_refused(
+        self, tmp_path, monkeypatch, server_module
+    ):
+        from src.utils.security import UserFacingError
+
+        cache_obj, binary = self._seed(tmp_path, monkeypatch, server_module)
+        _make_project(cache_obj, "hashless")
+        cache_obj._project_state_path("hashless").write_text(json.dumps({
+            "project_name": "hashless",
+            "analyzed": True,
+        }))
+
+        with pytest.raises(UserFacingError, match="without a binary hash"):
+            server_module.get_analysis_context(
+                str(binary), project_name="hashless"
+            )
+
+    def test_load_pdb_surfaces_a_project_refusal(
+        self, tmp_path, monkeypatch, server_module
+    ):
+        from src.utils.security import UserFacingError
+
+        _, binary = self._seed(tmp_path, monkeypatch, server_module)
+        pdb = tmp_path / "target.pdb"
+        pdb.write_bytes(b"PDB")
+
+        def _refuse(*args, **kwargs):
+            raise UserFacingError(
+                "Ghidra project 'shared' already holds a different binary."
+            )
+
+        monkeypatch.setattr(server_module, "get_analysis_context", _refuse)
+
+        result = server_module.load_pdb(str(binary), pdb_path=str(pdb))
+
+        assert "already holds a different binary" in result
+
     def test_unusable_override_is_reported_by_analyze_binary(
         self, tmp_path, monkeypatch, server_module
     ):

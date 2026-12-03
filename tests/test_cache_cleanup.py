@@ -532,6 +532,25 @@ def test_list_ghidra_projects_filters_by_binary_name(
     )
 
 
+def test_list_ghidra_projects_neutralises_the_program_name(
+    server_with_temp_cache, tmp_path
+):
+    server_module, cache_dir = server_with_temp_cache
+    binary = _binary(tmp_path)
+    name = "evil_deadbeef"
+    _make_project_artifacts(cache_dir, name)
+    server_module.cache.write_project_state(
+        name, str(binary), program_name="evil`name|with\nlines", analyzed=True
+    )
+
+    result = server_module.list_ghidra_projects()
+
+    assert "evil'name" in result
+    assert "evil`name" not in result
+    # Control characters are dropped and the pipe is escaped for the table.
+    assert "evil'name\\|withlines" in result
+
+
 def test_list_ghidra_projects_reports_empty_cache(server_with_temp_cache):
     server_module, _ = server_with_temp_cache
 

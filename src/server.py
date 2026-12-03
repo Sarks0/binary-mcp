@@ -1138,7 +1138,21 @@ def get_analysis_context(
             except OSError:
                 current_hash = None
             owner_hash = owner_state.get("binary_hash")
-            if current_hash and owner_hash and owner_hash != current_hash:
+            if not owner_hash:
+                # A record without a hash cannot prove which binary the
+                # project holds. Reuse would decline it, and the import path
+                # would overwrite the project, so refuse instead.
+                raise UserFacingError(
+                    f"Ghidra project '{project_name}' has an owner record "
+                    "without a binary hash; refusing to overwrite it. Remove "
+                    "that project first with clean_cache(binary_path=<its "
+                    "binary>, include_ghidra_projects=True).",
+                    internal_details=(
+                        f"project {project_name} owner record has no "
+                        "binary_hash"
+                    ),
+                )
+            if current_hash and owner_hash != current_hash:
                 raise UserFacingError(
                     f"Ghidra project '{project_name}' already holds a "
                     "different binary. Pass a different project_name, or "
@@ -2526,6 +2540,11 @@ def load_pdb(
             lines.append(f"  - Inspect {debug_log} for full Ghidra output.")
         return wrap_untrusted('\n'.join(lines), "PDB symbol names")
 
+    except UserFacingError as e:
+        # A project-name refusal is actionable text ("already holds a
+        # different binary"), not an internal fault. safe_error_message would
+        # replace it with a reference id and "contact support".
+        return str(e)
     except FileNotFoundError as e:
         return safe_path_error("load_pdb", e, "binary or PDB path")
     except (PathTraversalError, FileSizeError) as e:
@@ -2698,6 +2717,16 @@ def list_ghidra_projects(name_filter: str | None = None) -> str:
         def _cell(value) -> str:
             return str(value).replace("|", "\\|").replace("\n", " ")
 
+        def _display_label(value) -> str:
+            # program_name comes from the sample (Ghidra metadata), so strip
+            # anything that could reshape the table or open a code span, and
+            # bound it. The column is for identification, not evidence.
+            text = "".join(ch for ch in str(value) if ch.isprintable())
+            text = text.replace("`", "'")
+            if len(text) > 80:
+                text = text[:77] + "..."
+            return text
+
         status_labels = {
             "ready": "ready",
             "imported-not-analyzed": "imported (no analysis)",
@@ -2718,7 +2747,7 @@ def list_ghidra_projects(name_filter: str | None = None) -> str:
                 "| `{}` | {} | {} | {} | `{}` |".format(
                     _cell(project["project_name"]),
                     _cell(status_labels.get(project["status"], project["status"])),
-                    _cell(binary_name or "-"),
+                    _cell(_display_label(binary_name) if binary_name else "-"),
                     _cell(_format_size(project.get("size_bytes", 0))),
                     _cell(project["project_path"]),
                 )

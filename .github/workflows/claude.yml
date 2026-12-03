@@ -1,0 +1,50 @@
+name: Claude Code
+
+# Mention @claude in a PR comment, an inline review comment, a review body,
+# or an issue, and Claude responds in that thread. For example:
+#   "@claude review this PR"
+#   "@claude why does this test fail on Windows?"
+#
+# Setup (one-off, by a repo admin):
+#   1. Install the Claude GitHub App on this repo: https://github.com/apps/claude
+#   2. Add ONE secret under Settings -> Secrets and variables -> Actions:
+#        ANTHROPIC_API_KEY        (Console API key, sk-ant-...), or
+#        CLAUDE_CODE_OAUTH_TOKEN  (Pro/Max plan; run `claude setup-token` locally)
+#      and make the matching line under `with:` below the active one.
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened, assigned]
+
+jobs:
+  claude:
+    if: |
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read # lets Claude read CI results on PRs
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Run Claude Code
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

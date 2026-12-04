@@ -587,7 +587,11 @@ class ProjectCache:
                 "updated_at": time.time(),
             }
             path = self._project_name_path(binary_path)
-            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            # No leading dot: a dotfile whose name ends `.tmp` matched none of
+            # the cache-dir globs, so a crash between the open and the replace
+            # leaked a file that nothing ever removed and nothing even counted.
+            # The uuid stays -- two writers must not share a temp.
+            tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
             tmp.replace(path)
@@ -696,10 +700,20 @@ class ProjectCache:
                 "pdb_applied": bool(pdb_applied),
                 "imported_at": time.time(),
             }
-            tmp = state_path.with_suffix(".json.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            tmp.replace(state_path)
+            # Unique, and removed on the way out of a failure. The shared
+            # `<name>.owner.json.tmp` let two writers on one project tread on
+            # each other, and nothing swept what a failed replace left in
+            # `ghidra_projects/` -- the cache-dir globs do not reach in there.
+            tmp = state_path.with_name(
+                f"{state_path.name}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                tmp.replace(state_path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
             # Remember the name for later targeted runs, which are not handed
             # the explicit override. Both helpers swallow their own failures.
             self.remember_project_name(binary_path, project_name)
@@ -722,13 +736,21 @@ class ProjectCache:
         except OSError as e:
             logger.debug(f"Could not clear project state for {project_name}: {e}")
 
-    def list_projects(self) -> list[dict]:
+    def list_projects(self, include_sizes: bool = True) -> list[dict]:
         """Describe every Ghidra project on disk, newest import first.
 
         Built from the project directory and the ``.owner.json`` side-cars,
         never from the binaries themselves: hashing each binary would touch
         paths the caller may no longer have, and the owner record already
         carries what a listing needs.
+
+        ``include_sizes=False`` leaves every ``size_bytes`` as ``None`` and
+        skips the only expensive part of this: sizing a project means walking
+        and ``stat()``-ing its whole ``.rep`` tree, which for a multi-MB binary
+        holds tens of thousands of files. A human-facing listing is worth that
+        and asks for it; ``refresh_project_index`` runs at the tail of every
+        import and every project drop, and an index that exists so someone can
+        find a ``.gpr`` is not.
 
         Status is one of:
 
@@ -770,14 +792,16 @@ class ProjectCache:
             else:
                 status = "ready"
 
-            size_bytes = 0
-            if gpr_exists:
-                try:
-                    size_bytes += gpr.stat().st_size
-                except OSError:
-                    pass
-            if rep_exists:
-                size_bytes += self._dir_size_bytes(rep)
+            size_bytes = None
+            if include_sizes:
+                size_bytes = 0
+                if gpr_exists:
+                    try:
+                        size_bytes += gpr.stat().st_size
+                    except OSError:
+                        pass
+                if rep_exists:
+                    size_bytes += self._dir_size_bytes(rep)
 
             projects.append({
                 "project_name": name,
@@ -825,6 +849,9 @@ class ProjectCache:
         ``.gpr`` to open in the Ghidra GUI, never as an input to reuse. A
         write failure is logged and returns ``None`` rather than failing the
         import that triggered it.
+
+        Entries carry ``size_bytes: null``; ``list_ghidra_projects`` measures
+        sizes when it is asked for a listing instead.
         """
         try:
             project_dir = self.cache_dir / "ghidra_projects"
@@ -833,13 +860,22 @@ class ProjectCache:
                 "version": 1,
                 "generated_at": time.time(),
                 "project_dir": str(project_dir),
-                "projects": self.list_projects(),
+                # Sizes omitted on purpose: see list_projects. This runs at
+                # the tail of every import, and a size recorded then is stale
+                # as soon as anything touches the project anyway.
+                "projects": self.list_projects(include_sizes=False),
             }
             path = project_dir / "index.json"
-            tmp = project_dir / f".index.json.{uuid.uuid4().hex}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            tmp.replace(path)
+            # Same two reasons as the owner record above: no leading dot, and
+            # removed on the way out of a failure.
+            tmp = project_dir / f"index.json.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                tmp.replace(path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
             return payload
         except Exception as e:
             logger.warning(f"Could not refresh Ghidra project index: {e}")
@@ -862,6 +898,30 @@ class ProjectCache:
                 removed += 1
             except OSError as e:
                 logger.warning(f"Could not remove project artifact {p}: {e}")
+        return removed
+
+    def drop_project(self, project_name: str) -> int:
+        """Remove one Ghidra project by name. Returns paths removed (0-4).
+
+        The by-name counterpart to ``invalidate(include_project=True)``, which
+        can only reach projects through the *binary*: it looks every candidate
+        name up through the binary's current content hash, so it cannot remove
+        a project whose owning binary was rebuilt, moved or deleted. That is
+        exactly the project an explicit-name collision refuses over, so
+        without this there is no way out of that refusal short of wiping every
+        project in the cache.
+
+        The ``<hash>.project.json`` records are deliberately left alone: a
+        binary keeps the name it was given, and reuse declines a name with no
+        project on disk and imports under it again.
+        """
+        name = sanitize_project_name(str(project_name))
+        if not any(ch.isalnum() for ch in name):
+            raise ValueError(
+                "project_name must contain at least one letter or digit"
+            )
+        removed = self._drop_ghidra_project(name)
+        self.refresh_project_index()
         return removed
 
     def invalidate(self, binary_path: str, include_project: bool = False) -> bool:
@@ -968,10 +1028,12 @@ class ProjectCache:
 
         Args:
             include_projects: Also remove the entire ``ghidra_projects/``
-                directory. The next analyze on any binary will pay the
-                full auto-analysis cost again. Off by default because
+                directory, and with it the ``<hash>.project.json`` records
+                naming the projects. The next analyze on any binary will pay
+                the full auto-analysis cost again. Off by default because
                 Ghidra project state is the most expensive thing to
-                rebuild.
+                rebuild -- and when it is off those name records are kept, so
+                the surviving projects stay reusable.
 
         Returns:
             Number of files removed at the cache-dir top level. The
@@ -991,16 +1053,52 @@ class ProjectCache:
         # cannot see a name ending in .lock. A full wipe is the one place it
         # is safe to take: it already deletes the records those locks
         # protect, so a concurrent writer has lost its data either way.
-        for pattern in ("*.json.gz", "*.json", "*.diff.txt", "*.coverage.lock"):
+        # `*.tmp` catches the write-then-replace temporaries -- the
+        # project-name side-car's and the resume manifest's both land here.
+        # Nothing else owns them, so a crash or a full disk between the open
+        # and the replace leaked one permanently. Taking one from a writer
+        # mid-replace only fails that write, which is logged, and a full wipe
+        # is deleting the record it was writing anyway.
+        # `<hash>.project.json` is the exception, and only while the projects
+        # themselves are being kept. It is the sole record of the explicit name
+        # a project was created under: taking it while the project stays on
+        # disk strands it -- `resolve_project_name` falls back to
+        # `<stem>_<hash8>` and re-imports from scratch (the 10-15 min this
+        # option exists to avoid), and the old project is then reachable by
+        # neither reuse nor `clean_cache(binary_path=...)`, which looks it up
+        # through this same side-car. `invalidate` preserves it for the same
+        # reason. With `include_projects` the projects go too, so the record
+        # has nothing left to point at and goes with them.
+        for pattern in (
+            "*.json.gz", "*.json", "*.diff.txt", "*.coverage.lock", "*.tmp",
+        ):
             for cache_file in self.cache_dir.glob(pattern):
+                if not include_projects and cache_file.name.endswith(
+                    ".project.json"
+                ):
+                    continue
                 try:
                     cache_file.unlink()
                     count += 1
                 except Exception as e:
                     logger.error(f"Error deleting {cache_file}: {e}")
 
+        # The project directory's own write-then-replace temporaries (the
+        # owner records' and index.json's) are out of reach of the globs
+        # above, which never descend. The writers unlink their own on a failed
+        # replace, so this is the backstop for a hard crash -- and it runs even
+        # when the projects are being kept, because otherwise nothing but a
+        # full `include_projects` wipe ever collected one.
+        project_dir = self.cache_dir / "ghidra_projects"
+        if not include_projects and project_dir.is_dir():
+            for stale in project_dir.glob("*.tmp"):
+                try:
+                    stale.unlink()
+                    count += 1
+                except OSError as e:
+                    logger.error(f"Error deleting {stale}: {e}")
+
         if include_projects:
-            project_dir = self.cache_dir / "ghidra_projects"
             if project_dir.exists():
                 try:
                     shutil.rmtree(project_dir)
@@ -1158,7 +1256,9 @@ class ProjectCache:
         """Get total size of cache in bytes (all cache + sidecar files)."""
         total_size = 0
 
-        for pattern in ("*.json.gz", "*.json", "*.diff.txt", "*.coverage.lock"):
+        for pattern in (
+            "*.json.gz", "*.json", "*.diff.txt", "*.coverage.lock", "*.tmp",
+        ):
             for cache_file in self.cache_dir.glob(pattern):
                 try:
                     total_size += cache_file.stat().st_size

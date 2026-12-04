@@ -1292,6 +1292,118 @@ class TestDeltaRunLock:
             pass
         assert (tmp_path / "delta_run_sample.lock").exists()
 
+    def test_stem_lock_still_guards_the_manifest_under_an_explicit_name(
+        self, tmp_path
+    ):
+        """An explicit project name must not drop the stem lock.
+
+        The resume manifest is named `resume_manifest_<stem>.json`, so two
+        builds of one DLL collide on it however their projects are named. If
+        an explicit name replaced the stem key rather than adding to it, this
+        pair would run concurrently and `os.replace` one manifest under the
+        other's JVM.
+        """
+        from src.server import _delta_run_lock
+
+        with _delta_run_lock(
+            tmp_path, "/old/tquery.dll",
+            lock_key="tquery", project_lock_key="old_build",
+        ):
+            with pytest.raises(RuntimeError, match="already running"):
+                with _delta_run_lock(
+                    tmp_path, "/new/tquery.dll",
+                    lock_key="tquery", project_lock_key="new_build",
+                ):
+                    pass  # pragma: no cover
+
+    def test_project_lock_guards_two_binaries_given_one_name(self, tmp_path):
+        """Two unrelated binaries pointed at one project must serialise.
+
+        Nothing stops a caller passing the same `project_name` for two
+        different files; the project is created with `-overwrite`, so the
+        second would overwrite the first mid-run.
+        """
+        from src.server import _delta_run_lock
+
+        with _delta_run_lock(
+            tmp_path, "/a/one.dll", lock_key="one", project_lock_key="shared",
+        ):
+            with pytest.raises(RuntimeError, match="already running"):
+                with _delta_run_lock(
+                    tmp_path, "/b/two.dll",
+                    lock_key="two", project_lock_key="shared",
+                ):
+                    pass  # pragma: no cover
+
+        # Neither key shared: no contention.
+        with _delta_run_lock(
+            tmp_path, "/a/one.dll", lock_key="one", project_lock_key="p_one",
+        ):
+            with _delta_run_lock(
+                tmp_path, "/b/two.dll", lock_key="two", project_lock_key="p_two",
+            ):
+                pass
+
+    def test_both_lock_files_are_taken(self, tmp_path):
+        from src.server import _delta_run_lock
+
+        with _delta_run_lock(
+            tmp_path, "/old/tquery.dll",
+            lock_key="tquery", project_lock_key="custom",
+        ):
+            pass
+        assert (tmp_path / "delta_run_tquery.lock").exists()
+        assert (tmp_path / "delta_run_custom.lock").exists()
+
+    def test_a_project_name_equal_to_the_stem_takes_one_lock(self, tmp_path):
+        """The derived-name case must not deadlock against itself."""
+        from src.server import _delta_run_lock
+
+        with _delta_run_lock(
+            tmp_path, "/old/tquery.dll",
+            lock_key="tquery", project_lock_key="tquery",
+        ):
+            pass
+        assert (tmp_path / "delta_run_tquery.lock").exists()
+
+    def test_two_runs_wanting_both_locks_do_not_deadlock(self, tmp_path):
+        """Crossed acquisition cannot deadlock: every acquirer sorts the keys.
+
+        Without a global order, a run holding `aaa` and waiting on `zzz` could
+        meet one holding `zzz` and waiting on `aaa`, and both would wait out
+        their budget.
+        """
+        import threading
+        import time
+
+        from src.server import _delta_run_lock
+
+        done = []
+        errors = []
+
+        def _run(first, second):
+            try:
+                with _delta_run_lock(
+                    tmp_path, "/x/bin", lock_key=first,
+                    project_lock_key=second, wait_seconds=10.0,
+                ):
+                    time.sleep(0.2)
+                    done.append(first)
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        threads = [
+            threading.Thread(target=_run, args=("aaa", "zzz"), daemon=True),
+            threading.Thread(target=_run, args=("zzz", "aaa"), daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+
+        assert errors == []
+        assert sorted(done) == ["aaa", "zzz"]
+
 
 class TestDeltaMerge:
     def test_replaces_by_address(self):

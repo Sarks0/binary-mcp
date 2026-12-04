@@ -1405,6 +1405,11 @@ _SERVER_TOOLS_WITHOUT_SAMPLE_TEXT: dict[str, str] = {
     "start_analysis_session": "session id, operator name/tags, server instructions",
     "get_session_summary": "session metadata, tool NAMES and counts",
     "find_related_sessions": "session ids, operator names and timestamps",
+    "list_ghidra_projects": (
+        "project names, operator paths and sizes; the one sample-derived "
+        "field (program name) is display-sanitised: control characters and "
+        "backticks stripped, length bounded"
+    ),
 }
 
 

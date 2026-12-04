@@ -1,7 +1,7 @@
 """
 Binary MCP Server for comprehensive binary analysis.
 
-Provides 166 tools for static and dynamic binary analysis:
+Provides 167 tools for static and dynamic binary analysis:
 - Static analysis via Ghidra (headless mode) for native binaries
 - Static analysis via ILSpyCmd for .NET assemblies
 - Dynamic analysis via x64dbg (native plugin)
@@ -45,7 +45,10 @@ from src.engines.jobs import JobRegistry
 from src.engines.session import AnalysisType, UnifiedSessionManager
 from src.engines.static.ghidra.coverage_store import CoverageStore, has_reviewable_body
 from src.engines.static.ghidra.coverage_store import auto_mark as auto_mark_reviewed
-from src.engines.static.ghidra.project_cache import ProjectCache
+from src.engines.static.ghidra.project_cache import (
+    ProjectCache,
+    sanitize_project_name,
+)
 from src.engines.static.ghidra.runner import GhidraAnalysisError, GhidraRunner
 from src.tool_catalog import CODE as CODE_OUTPUT
 from src.tool_catalog import apply_catalog as apply_tool_catalog
@@ -581,47 +584,27 @@ _TARGETED_RUN_LOCK_WAIT_SECONDS = 300.0
 
 
 @contextlib.contextmanager
-def _delta_run_lock(
+def _single_run_lock(
     cache_dir: Path,
     binary_path: str,
-    lock_key: str | None = None,
-    wait_seconds: float = 0.0,
+    key: str,
+    deadline: float,
+    wait_seconds: float,
 ):
-    """
-    Cross-platform exclusive lock over the per-binary Ghidra run resources.
+    """One ``delta_run_<key>.lock``, held for the body. See _delta_run_lock.
 
-    Two parallel runs on one binary race on the manifest and the cache file;
-    two parallel runs on binaries that merely share a *filename stem* race on
-    the Ghidra project, which is named from the stem and created with
-    ``-overwrite``. ``lock_key`` is therefore the sanitized project name rather
-    than the path, so the lock covers exactly the collisions that exist.
-
-    ``wait_seconds`` is how long to queue, and the right answer is "as long as
-    this caller can afford". Queueing matters because ``lock_key`` is the
-    stem-only project name: the contender is as likely to be a *different build
-    of the same DLL* as another writer of this cache, and an old and a new build
-    of one DLL is the patch-diff case -- failing the second of those breaks the
-    workflow to protect it. So a run that can degrade to a job handle queues,
-    and a plain analysis queues longest. Zero is for callers that must answer
-    now and have somewhere to put a refusal, and for probing whether the lock
-    is free at all.
+    ``deadline`` is a ``time.monotonic()`` instant shared by every lock of one
+    acquisition, so nesting two of these queues for the caller's budget in
+    total rather than once per lock.
 
     The lock file is deliberately never unlinked. Removing it while another
     process waits on that inode lets a third create a fresh file and take a
     second "exclusive" lock on the same resource.
     """
-    # Deliberately no mkdir. `ProjectCache.__init__` owns creating the cache
-    # directory; creating it here would put a `mkdir(parents=True)` on the path
-    # of every Ghidra run, and against a mocked cache `Path(MagicMock)` yields
-    # a plausible relative path rather than raising -- which is exactly how a
-    # stray `MagicMock/` tree got committed once already (see 37d2820).
-    cache_dir = Path(cache_dir)
-    key = lock_key or Path(binary_path).stem
     lock_path = cache_dir / f"delta_run_{key}.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
     locked = False
     try:
-        deadline = time.monotonic() + max(0.0, wait_seconds)
         while True:
             locked = _try_lock(fd)
             if locked or time.monotonic() >= deadline:
@@ -644,6 +627,67 @@ def _delta_run_lock(
             os.close(fd)
         except OSError:
             pass
+
+
+@contextlib.contextmanager
+def _delta_run_lock(
+    cache_dir: Path,
+    binary_path: str,
+    lock_key: str | None = None,
+    wait_seconds: float = 0.0,
+    project_lock_key: str | None = None,
+):
+    """
+    Cross-platform exclusive lock over the per-binary Ghidra run resources.
+
+    A run contends for two *separately named* resources, so this takes a lock
+    on each:
+
+    - ``lock_key``, the sanitized filename stem, covers the resume manifest
+      (``resume_manifest_<stem>.json``) and the cache file. Those are named
+      from the stem, so two binaries that merely share a stem -- an old and a
+      new build of one DLL, the patch-diff case -- collide on them.
+    - ``project_lock_key``, the project the run will actually touch, covers the
+      Ghidra project directory, created with ``-overwrite``.
+
+    These two are the same name only while the project name is derived from the
+    stem. An explicit ``project_name`` (remembered thereafter, so permanently)
+    makes them diverge, and locking just one of them then leaves the other
+    resource unguarded: keying only on the project lets two stem-mates
+    ``os.replace`` one manifest under each other's running JVM, which costs the
+    caller functions it asked for and loses one of the two merged caches.
+
+    Both are taken in sorted order under one deadline. Sorted is what makes
+    nesting safe: every acquirer orders the same way, so two runs sharing one
+    of two locks cannot each hold the other's.
+
+    ``wait_seconds`` is how long to queue, and the right answer is "as long as
+    this caller can afford". Queueing matters because the contender on the stem
+    lock is as likely to be a *different build of the same DLL* as another
+    writer of this cache, and failing the second of those breaks the workflow
+    the lock protects. So a run that can degrade to a job handle queues, and a
+    plain analysis queues longest. Zero is for callers that must answer now and
+    have somewhere to put a refusal, and for probing whether the lock is free
+    at all.
+    """
+    # Deliberately no mkdir. `ProjectCache.__init__` owns creating the cache
+    # directory; creating it here would put a `mkdir(parents=True)` on the path
+    # of every Ghidra run, and against a mocked cache `Path(MagicMock)` yields
+    # a plausible relative path rather than raising -- which is exactly how a
+    # stray `MagicMock/` tree got committed once already (see 37d2820).
+    cache_dir = Path(cache_dir)
+    keys = {lock_key or Path(binary_path).stem}
+    if project_lock_key:
+        keys.add(project_lock_key)
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    with contextlib.ExitStack() as stack:
+        for key in sorted(keys):
+            stack.enter_context(
+                _single_run_lock(
+                    cache_dir, binary_path, key, deadline, wait_seconds
+                )
+            )
+        yield
 
 
 # Top-level context fields a full run re-extracts from the whole program. A
@@ -899,6 +943,7 @@ def get_analysis_context(
     force_decompile: bool = False,
     target_addresses: list[str] | None = None,
     job_context=None,
+    project_name: str | None = None,
 ) -> dict:
     """
     Get or create analysis context for a binary.
@@ -934,6 +979,10 @@ def get_analysis_context(
             top-level default. Tools that genuinely need pseudocode either
             request ``"full"`` explicitly or use the peek-and-upgrade
             pattern in ``decompile_function``.
+        project_name: Explicit Ghidra project name. Sanitised like a derived
+            name. When omitted, the name remembered for this binary is used,
+            falling back to ``<stem>_<hash8>``. A name whose owner record
+            names a different binary is refused rather than overwritten.
 
     Returns:
         Analysis context dict
@@ -944,7 +993,8 @@ def get_analysis_context(
             :class:`HardLinkError`, if it has more than one name)
         FileSizeError: If the file exceeds the analysis size limit
         FileNotFoundError: If no file exists at the path
-        ValueError: If the path names something that is not a file
+        ValueError: If the path names something that is not a file, or
+            ``project_name`` sanitises to nothing usable
 
     The last four propagate UNCHANGED from :func:`sanitize_binary_path`. They
     used to be caught here and re-raised as
@@ -980,6 +1030,22 @@ def get_analysis_context(
     )
     # Use string representation for consistency with rest of codebase
     binary_path = str(validated_path)
+
+    # Resolve the project name before taking the run lock: the lock key has to
+    # name the project that will actually be touched, not just the binary stem.
+    # An explicit override is sanitised here too, so a bad one fails before a
+    # job is queued.
+    explicit_project_name = project_name is not None
+    derived_project_name = cache.project_name_for(binary_path)
+    remembered_project_name = cache.read_project_name(binary_path)
+    project_name = cache.resolve_project_name(binary_path, project_name)
+    # Two resources, two locks (see `_delta_run_lock`): the stem names the
+    # resume manifest and the cache file, the project name names the Ghidra
+    # project. They diverge as soon as an explicit name is in play, and
+    # swapping one for the other would leave the manifest unguarded for
+    # stem-mates -- so pass both and let the lock nest them.
+    run_lock_key = cache._get_project_name(binary_path)
+    project_lock_key = project_name
 
     # A targeted run is an extension of an existing cache by definition -- it
     # merges bodies back into it -- so it always takes the incremental path.
@@ -1065,8 +1131,9 @@ def get_analysis_context(
     delta_lock_cm = _delta_run_lock(
         cache.cache_dir,
         binary_path,
-        lock_key=cache._get_project_name(binary_path),
+        lock_key=run_lock_key,
         wait_seconds=run_lock_wait,
+        project_lock_key=project_lock_key,
     )
     delta_lock_cm.__enter__()
     if resume_from_cache is not None:
@@ -1108,7 +1175,85 @@ def get_analysis_context(
         # project instead of re-importing and re-running auto-analysis. Decided
         # under the lock on purpose: the owner record it reads is rewritten by
         # any import run on this binary.
-        project_name = cache.project_name_for(binary_path)
+        owner_state = cache.read_project_state(project_name)
+        if owner_state:
+            try:
+                current_hash = cache._get_binary_hash(binary_path)
+            except OSError:
+                current_hash = None
+            owner_hash = owner_state.get("binary_hash")
+            # Whose project is this? These refusals exist to stop one binary
+            # silently overwriting *another* binary's project, so the question
+            # is the path, not the hash. A record naming this same path is this
+            # binary's own project, and a hash that no longer matches it just
+            # means the file was rebuilt in place -- the ordinary "re-download
+            # the latest build" case. Refusing that would be a dead end: the
+            # name is remembered, so every later run resolves to it and hits
+            # the same refusal. `_project_reuse_decision` already handles it,
+            # declining reuse with "project holds a different binary" so the
+            # run re-imports with -overwrite.
+            owner_path = owner_state.get("binary_path")
+            try:
+                same_binary = bool(owner_path) and Path(owner_path) == Path(
+                    binary_path
+                ).resolve()
+            except OSError:
+                same_binary = False
+            if not same_binary:
+                if not owner_hash:
+                    # A record without a hash cannot prove which binary the
+                    # project holds, and it does not name this one. Reuse
+                    # would decline it and the import path would overwrite the
+                    # project, so refuse instead.
+                    raise UserFacingError(
+                        f"Ghidra project '{project_name}' has an owner record "
+                        "without a binary hash; refusing to overwrite it. "
+                        "Pass a different project_name, or remove that "
+                        "project with clean_cache(project_name="
+                        f"'{project_name}').",
+                        internal_details=(
+                            f"project {project_name} owner record has no "
+                            "binary_hash"
+                        ),
+                    )
+                if current_hash and owner_hash != current_hash:
+                    raise UserFacingError(
+                        f"Ghidra project '{project_name}' already holds a "
+                        "different binary. Pass a different project_name, or "
+                        "remove that project with clean_cache(project_name="
+                        f"'{project_name}'). list_ghidra_projects shows what "
+                        "each project holds.",
+                        internal_details=(
+                            f"project {project_name} owner hash {owner_hash} "
+                            f"!= current {current_hash}"
+                        ),
+                    )
+        elif (
+            project_name != derived_project_name
+            and cache.project_exists(project_name)
+            and remembered_project_name != project_name
+        ):
+            # No owner record means this is not one of ours (a manual project,
+            # or a legacy stem-named one). An explicit name is a request to
+            # reuse that slot; overwriting it silently is not. A remembered
+            # name is different: that is our own import that died before
+            # writing its owner record, so retrying it is the point.
+            raise UserFacingError(
+                f"Ghidra project '{project_name}' already exists but has no "
+                "owner record; refusing to overwrite it. Pass a different "
+                "project_name, or remove that project with clean_cache("
+                f"project_name='{project_name}').",
+                internal_details=(
+                    f"{project_name} exists without an owner record; "
+                    "explicit override would overwrite it"
+                ),
+            )
+
+        # Persist an explicit choice before the run so a concurrent targeted
+        # decompile resolves to the same project instead of deriving one.
+        if explicit_project_name:
+            cache.remember_project_name(binary_path, project_name)
+
         reuse_project, reuse_reason, project_state = _project_reuse_decision(
             binary_path,
             project_name,
@@ -1868,6 +2013,7 @@ def analyze_binary(
     pdb_path: str | None = None,
     enable_fid: bool = False,
     analysis_depth: str = "full",
+    project_name: str | None = None,
     wait: bool = True,
 ) -> str:
     """
@@ -1887,28 +2033,28 @@ def analyze_binary(
         loader: Loader when AutoImporter fails: PeLoader, ElfLoader,
             MachoLoader, BinaryLoader or CoffLoader
         skip_compatibility_check: Skip the pre-analysis compatibility check
-        skip_decompile: Structural pass without pseudocode; functions,
-            imports, strings and the memory map are still extracted.
-        max_functions: Cap functions processed this run (pairs with
-            ``incremental`` for multi-pass coverage of huge binaries).
+        skip_decompile: Structural pass without pseudocode; structure and
+            imports are still extracted.
+        max_functions: Cap functions this run (with ``incremental``, for
+            huge binaries).
         function_timeout: Per-function decompile timeout in seconds; lower
             values skip anti-analysis code faster.
         incremental: Extend an existing cache instead of starting fresh.
         start_address / end_address: Hex bounds restricting the run to an
             address range (e.g. ``"0x61abbc"``).
-        pdb_path: Windows PDB staged next to the binary so Ghidra applies its
-            symbols. When omitted, a first non-shallow PE import tries the
-            symbol server per ``BINARY_MCP_AUTO_PDB`` (default: only binaries
-            whose version info names Microsoft). The summary's **Symbols**
-            line says what happened; "fetch FAILED" is not "not published".
+        pdb_path: Windows PDB staged so Ghidra applies its symbols. When
+            omitted, a first non-shallow PE import tries the symbol server per
+            ``BINARY_MCP_AUTO_PDB``; the summary's **Symbols** line says what
+            happened, and "fetch FAILED" is not "not published".
         enable_fid: Run Ghidra Function ID fingerprinting; query the matches
             with ``fid_match``.
-        analysis_depth: ``"full"`` (default) runs every analyzer and
-            decompiles every function. ``"structural"`` skips decompilation.
-            ``"shallow"`` adds ``-noanalysis``: symbols and basic disassembly
-            only, no xrefs, for triage of multi-MB binaries. The Ghidra
-            project is kept, so later ``decompile_function`` /
-            ``decompile_functions`` calls reopen it instead of re-importing.
+        analysis_depth: ``"full"`` (default) analyzes and decompiles every
+            function. ``"structural"`` skips decompilation. ``"shallow"`` adds
+            ``-noanalysis`` (symbols and basic disassembly only). The Ghidra
+            project is kept, so later decompiles reopen it.
+        project_name: Explicit Ghidra project name; applies at import. On a
+            warm cache use ``force_reanalyze``. Refused if owned by another
+            binary.
         wait: The analysis always runs as a background job. ``wait=True``
             (default) blocks on it for up to ``BINARY_MCP_INLINE_DEADLINE``
             seconds (default 25), then returns a ``job_id``; ``wait=False``
@@ -1948,6 +2094,14 @@ def analyze_binary(
         # it.
         binary_path = confine_binary_path(binary_path)
 
+        # Validate the explicit name even when the cache short-circuits below;
+        # a name that sanitises to nothing should not be silently ignored.
+        if project_name is not None:
+            try:
+                project_name = cache.resolve_project_name(binary_path, project_name)
+            except ValueError as e:
+                return f"Error: {e}"
+
         # Pre-analysis compatibility check (unless skipped or using cache)
         if not skip_compatibility_check and not cache.get_cached(binary_path):
             try:
@@ -1982,6 +2136,7 @@ Format: {compat_info.format.value}
             pdb_path=pdb_path,
             enable_fid=enable_fid,
             analysis_depth=analysis_depth,
+            project_name=project_name,
         )
 
         # A warm cache needs no Ghidra run, so it must not pay for the job
@@ -2244,6 +2399,7 @@ def load_pdb(
     symbol_path: str | None = None,
     skip_decompile: bool = True,
     analysis_depth: str = "structural",
+    project_name: str | None = None,
     allow_non_microsoft: bool = False,
 ) -> str:
     """
@@ -2281,6 +2437,8 @@ def load_pdb(
         analysis_depth: "structural" (default) applies PDB symbols + xrefs
                   + memory map without decompile. "full" decompiles every
                   function (slow). "shallow" skips most analysis.
+        project_name: Explicit project name; defaults to the one already
+                  remembered for this binary.
         allow_non_microsoft: Attempt the auto-fetch even when the target is
                   not a Microsoft binary and the only configured server is
                   the Microsoft public one. Default False, which returns
@@ -2305,6 +2463,12 @@ def load_pdb(
             # hand-rolled missing-file branch bought nothing except an echo of
             # the caller's path.
             return safe_path_error("load_pdb", e, "binary path")
+
+        if project_name is not None:
+            try:
+                project_name = cache.resolve_project_name(binary_path, project_name)
+            except ValueError as e:
+                return f"Error: {e}"
 
         pdb_was_fetched = False
         if pdb_path in (None, "", "auto"):
@@ -2382,6 +2546,7 @@ def load_pdb(
             pdb_path=pdb_path,
             skip_decompile=skip_decompile,
             analysis_depth=analysis_depth,
+            project_name=project_name,
         )
 
         post_functions = context.get("functions", [])
@@ -2441,6 +2606,11 @@ def load_pdb(
             lines.append(f"  - Inspect {debug_log} for full Ghidra output.")
         return wrap_untrusted('\n'.join(lines), "PDB symbol names")
 
+    except UserFacingError as e:
+        # A project-name refusal is actionable text ("already holds a
+        # different binary"), not an internal fault. safe_error_message would
+        # replace it with a reference id and "contact support".
+        return str(e)
     except FileNotFoundError as e:
         return safe_path_error("load_pdb", e, "binary or PDB path")
     except (PathTraversalError, FileSizeError) as e:
@@ -2454,31 +2624,38 @@ def load_pdb(
 def clean_cache(
     binary_path: str | None = None,
     include_ghidra_projects: bool = False,
+    project_name: str | None = None,
 ) -> str:
     """
     Drop cached analysis artifacts from the cache directory.
 
-    Use this to free disk space, force a clean re-analyze, or recover
-    from a stuck cache state. The user-supplied notes side-car
-    (``<hash>.notes.json``) is preserved on per-binary invalidation so
-    annotations survive a re-analyze; a full wipe (no ``binary_path``)
-    drops them.
+    Frees disk space, forces a clean re-analyze, or recovers a stuck cache.
+    Per-binary invalidation keeps the notes side-car so annotations survive
+    a re-analyze; a full wipe (no arguments) drops them.
 
     Args:
-        binary_path: Path to a specific binary to invalidate. Omit to
-            wipe the entire cache directory.
+        binary_path: Invalidate just this binary. Omit to wipe the cache.
         include_ghidra_projects: Also remove the matching Ghidra project
-            artifacts (``ghidra_projects/<name>.{gpr,lock,rep}``). Off by
-            default because Ghidra project state is the most expensive
-            thing to rebuild -- only include it when you genuinely want
-            to discard the project (e.g. corrupted lock file, switching
-            Ghidra versions).
+            (``ghidra_projects/<name>.{gpr,lock,rep}``). Off by default:
+            project state is the most expensive thing to rebuild.
+        project_name: Remove exactly this Ghidra project, by name -- the
+            way out when analyze_binary refuses a project_name held by
+            another binary. list_ghidra_projects shows the names. Not
+            combinable with binary_path.
 
     Returns:
-        Summary of what was removed and how much space was freed.
+        What was removed and how much space was freed.
     """
     try:
         cache_dir = cache.cache_dir
+
+        if project_name is not None and binary_path is not None:
+            return (
+                "**clean_cache: pass either binary_path or project_name, "
+                "not both**\n"
+                "- binary_path invalidates one binary's cached analysis\n"
+                "- project_name removes one Ghidra project by name"
+            )
 
         def _dir_size(path: Path) -> int:
             total = 0
@@ -2494,6 +2671,35 @@ def clean_cache(
             return total
 
         before = _dir_size(cache_dir)
+
+        # Why this is its own route rather than a flag on `binary_path`: that
+        # route reaches projects only through `invalidate`, which resolves
+        # every candidate name from the binary's *current* content hash. So it
+        # cannot remove a project whose owning binary has since been rebuilt,
+        # moved or deleted -- and that is precisely the project an
+        # explicit-name collision refuses over. Without this, the only escape
+        # from that refusal was wiping every project in the cache.
+        if project_name is not None:
+            try:
+                removed_paths = cache.drop_project(project_name)
+            except ValueError as e:
+                return f"**clean_cache: invalid project_name** - {e}"
+            after = _dir_size(cache_dir)
+            freed = before - after
+            if not removed_paths:
+                return (
+                    f"**No Ghidra project named "
+                    f"'{sanitize_project_name(str(project_name))}'**\n"
+                    "- Nothing removed. Run list_ghidra_projects to see the "
+                    "names on disk."
+                )
+            return (
+                f"**Ghidra project "
+                f"'{sanitize_project_name(str(project_name))}' removed**\n"
+                f"- Project artifacts removed: {removed_paths}\n"
+                f"- Cached analysis for its binary kept\n"
+                f"- Freed: {freed / (1024 * 1024):.2f} MB"
+            )
 
         if binary_path is not None:
             try:
@@ -2560,6 +2766,114 @@ def clean_cache(
     except Exception as e:
         logger.exception(f"clean_cache failed: {e}")
         return safe_error_message("Cache cleanup failed", e)
+
+
+@app.tool()
+def list_ghidra_projects(name_filter: str | None = None) -> str:
+    """
+    List Ghidra projects on disk so one can be opened in the Ghidra GUI.
+
+    Projects are named ``<stem>_<hash8>``; this prints the exact ``.gpr``
+    path to open. Also kept in ``ghidra_projects/index.json``.
+
+    Args:
+        name_filter: Case-insensitive substring matched against the project
+            name, program name and binary path. Omit to list everything.
+
+    Returns:
+        A table of projects, newest import first, with status, size and the
+        ``.gpr`` path to open in Ghidra.
+    """
+    try:
+        projects = cache.list_projects()
+
+        needle = (name_filter or "").strip().lower()
+        if needle:
+            projects = [
+                project for project in projects
+                if needle in " ".join(
+                    str(project.get(key) or "")
+                    for key in ("project_name", "program_name", "binary_path")
+                ).lower()
+            ]
+
+        index_path = cache.cache_dir / "ghidra_projects" / "index.json"
+        if not projects:
+            suffix = f" matching `{name_filter}`" if needle else ""
+            return (
+                f"**No Ghidra projects found{suffix}**\n\n"
+                "Projects appear here after `analyze_binary` imports a "
+                f"binary (the project is kept). Index: `{index_path}`"
+            )
+
+        def _format_size(num_bytes: int) -> str:
+            value = float(num_bytes)
+            for unit in ("B", "KB", "MB", "GB"):
+                if value < 1024 or unit == "GB":
+                    if unit == "B":
+                        return f"{value:.0f} B"
+                    return f"{value:.1f} {unit}"
+                value /= 1024
+            return f"{value:.1f} GB"
+
+        def _cell(value) -> str:
+            return str(value).replace("|", "\\|").replace("\n", " ")
+
+        def _display_label(value) -> str:
+            # program_name comes from the sample (Ghidra metadata), so strip
+            # anything that could reshape the table or open a code span, and
+            # bound it. The column is for identification, not evidence.
+            text = "".join(ch for ch in str(value) if ch.isprintable())
+            text = text.replace("`", "'")
+            if len(text) > 80:
+                text = text[:77] + "..."
+            return text
+
+        status_labels = {
+            "ready": "ready",
+            "imported-not-analyzed": "imported (no analysis)",
+            "no-owner-record": "no owner record",
+            "incomplete": "incomplete",
+        }
+
+        limit = 50
+        shown = projects[:limit]
+        lines = [f"**Ghidra projects ({len(projects)})**", ""]
+        lines.append("| Project | Status | Binary | Size | Open this file |")
+        lines.append("|---|---|---|---|---|")
+        for project in shown:
+            binary_name = project.get("program_name")
+            if not binary_name and project.get("binary_path"):
+                binary_name = Path(project["binary_path"]).name
+            lines.append(
+                "| `{}` | {} | {} | {} | `{}` |".format(
+                    _cell(project["project_name"]),
+                    _cell(status_labels.get(project["status"], project["status"])),
+                    _cell(_display_label(binary_name) if binary_name else "-"),
+                    _cell(_format_size(project.get("size_bytes") or 0)),
+                    _cell(project["project_path"]),
+                )
+            )
+        if len(projects) > limit:
+            lines.append(
+                f"| ... | | | | *{len(projects) - limit} more in the index* |"
+            )
+
+        total_size = sum(p.get("size_bytes") or 0 for p in projects)
+        lines.extend([
+            "",
+            f"Total size: {_format_size(total_size)}",
+            f"Index: `{index_path}`",
+            "",
+            "Open with Ghidra: **File -> Open Project**, then select the "
+            "`.gpr` above. Do not open it while a binary-mcp run is using the "
+            "same binary: Ghidra holds a project lock.",
+        ])
+        return "\n".join(lines)
+
+    except Exception as e:
+        logger.exception(f"list_ghidra_projects failed: {e}")
+        return safe_error_message("Failed to list Ghidra projects", e)
 
 
 @app.tool()

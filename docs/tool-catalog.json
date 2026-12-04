@@ -569,6 +569,10 @@
         "runs-engine"
       ]
     },
+    "list_ghidra_projects": {
+      "category": "admin",
+      "facets": []
+    },
     "list_python_archive_contents": {
       "category": "triage",
       "facets": []

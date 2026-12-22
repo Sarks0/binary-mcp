@@ -646,6 +646,11 @@ static const unsigned long long REQUEST_DEADLINE_MS = 15000;
 // client sends its headers immediately; only a stalling peer needs longer.
 static const unsigned long long HEADER_DEADLINE_MS = 5000;
 
+// How long StartHTTPServer keeps retrying a bind that fails with
+// WSAEADDRINUSE before giving up. Covers the TIME_WAIT a previous server
+// instance can leave behind (240 s on old Windows defaults, 120 s on current).
+static const unsigned long long BIND_RETRY_MS = 130000;
+
 // Parse a Content-Length header value. Returns false if the value is absent-
 // but-present-looking, malformed, negative, or above MAX_CONTENT_LENGTH.
 // strtoll rather than atoi: atoi has no way to report failure and no way to
@@ -704,6 +709,55 @@ static bool ParseContentLength(const std::string& request, bool& found, size_t& 
 // truncated on the wire: the client had a Content-Length promising more than it
 // would ever receive and sat there until its own read timeout expired. Loop
 // until everything is written or the socket fails.
+// Closing client connections without leaving this side lingering.
+//
+// The listener holds its port with SO_EXCLUSIVEADDRUSE, and Winsock does not
+// let another exclusive socket bind that port "until the original connection
+// becomes inactive". Whichever side closes a TCP connection first keeps it in
+// TIME_WAIT afterwards, and this server used to close every connection first
+// (closesocket right after the response). After a restart of x64dbg the new
+// server could therefore fail to bind 8765 for minutes, and the bridge had no
+// server at all.
+//
+// So the server no longer closes first:
+//   * a connection it served waits briefly for the client to close (the
+//     response carries Connection: close, so a well-behaved client does so as
+//     soon as it has read it), and only then closes its own end;
+//   * a connection it refuses, or a client that does not close in time, is
+//     reset (SO_LINGER 0), which leaves no TIME_WAIT on this side.
+
+// Reset the connection: nothing lingers on this side.
+static void AbortConnection(SOCKET sock) {
+    linger hardClose = {};
+    hardClose.l_onoff = 1;
+    hardClose.l_linger = 0;
+    setsockopt(sock, SOL_SOCKET, SO_LINGER, (const char*)&hardClose, sizeof(hardClose));
+    closesocket(sock);
+}
+
+// After a response: let the client close first, bounded so a client that
+// never closes cannot hold the single-threaded server.
+static const unsigned long long CLIENT_CLOSE_WAIT_MS = 1000;
+
+static void CloseServedConnection(SOCKET sock) {
+    int pollTimeout = 100;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&pollTimeout, sizeof(pollTimeout));
+    const unsigned long long deadline = GetTickCount64() + CLIENT_CLOSE_WAIT_MS;
+    char discard[1024];
+    while (GetTickCount64() < deadline) {
+        const int got = recv(sock, discard, sizeof(discard), 0);
+        if (got == 0) {
+            // The client closed first, so the lingering state is on its side.
+            closesocket(sock);
+            return;
+        }
+        if (got == SOCKET_ERROR && WSAGetLastError() != WSAETIMEDOUT) {
+            break;  // reset or other failure: nothing left to wait for
+        }
+    }
+    AbortConnection(sock);
+}
+
 static bool SendAll(SOCKET sock, const char* data, size_t length) {
     size_t sent = 0;
     while (sent < length) {
@@ -1288,11 +1342,29 @@ bool StartHTTPServer(const Listener::Options& options) {
     serverAddr.sin_addr.s_addr = htonl(bindAddr);
     serverAddr.sin_port = htons(static_cast<unsigned short>(options.port));
 
-    if (bind(listenSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
-        Log("Failed to bind to %s:%d: %d", options.bind.c_str(), options.port,
-            WSAGetLastError());
-        closesocket(listenSocket);
-        return false;
+    // Retry while the address is in use, for a bounded time. Connections from
+    // a previous server instance (one killed mid-request, or a build before
+    // the close changes above) keep an exclusively-held port unbindable until
+    // they become inactive, which on Windows can take a couple of minutes.
+    // Failing at once left a restarted x64dbg with no bridge; anything other
+    // than "in use" still fails immediately.
+    const unsigned long long bindGiveUpAt = GetTickCount64() + BIND_RETRY_MS;
+    bool reportedWait = false;
+    while (bind(listenSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
+        const int bindError = WSAGetLastError();
+        if (bindError != WSAEADDRINUSE || GetTickCount64() >= bindGiveUpAt) {
+            Log("Failed to bind to %s:%d: %d", options.bind.c_str(), options.port,
+                bindError);
+            closesocket(listenSocket);
+            return false;
+        }
+        if (!reportedWait) {
+            Log("%s:%d is still in use (a previous server's connections may still be "
+                "closing); retrying for up to %llu s", options.bind.c_str(),
+                options.port, BIND_RETRY_MS / 1000);
+            reportedWait = true;
+        }
+        Sleep(2000);
     }
 
     // Listen for connections
@@ -1362,7 +1434,7 @@ bool StartHTTPServer(const Listener::Options& options) {
             const std::string peer = FormatIPv4(peerAddr);
             Log("Refusing connection from %s: not in --allow-client", peer.c_str());
             ActivityLog::Event("client.rejected", ActivityLog::LOW_PRIORITY).Str("peer", peer);
-            closesocket(clientSocket);
+            AbortConnection(clientSocket);
             continue;
         }
 
@@ -1372,7 +1444,7 @@ bool StartHTTPServer(const Listener::Options& options) {
         // here, before they cost a handshake. Loopback is exempt -- see
         // Listener::PeerThrottle.
         if (!throttle.Allowed(peerAddr, GetTickCount64())) {
-            closesocket(clientSocket);
+            AbortConnection(clientSocket);
             continue;
         }
 
@@ -1400,7 +1472,7 @@ bool StartHTTPServer(const Listener::Options& options) {
                 ActivityLog::Event("tls.handshake_failed", ActivityLog::LOW_PRIORITY)
                     .Str("peer", FormatIPv4(peerAddr));
                 throttle.RecordFailure(peerAddr, GetTickCount64());
-                closesocket(clientSocket);
+                AbortConnection(clientSocket);
                 continue;
             }
             tls = &tlsChannel;
@@ -1421,10 +1493,13 @@ bool StartHTTPServer(const Listener::Options& options) {
             const unsigned long long headerDeadline = requestStart + HEADER_DEADLINE_MS;
             // The TLS channel loops recv() internally, so the deadline checks
             // in this block cannot see a peer that drips bytes inside one
-            // conn.Recv(). Hand the channel the same instant so the bound
-            // holds on both transports.
+            // conn.Recv(). Hand the channel the HEADER deadline first, and the
+            // whole-request deadline only once the headers are in (below), so
+            // the shorter header budget holds on both transports: giving the
+            // channel the 15 s deadline here let a TLS peer dribble its
+            // headers for three times as long as a plaintext one.
             if (tls != nullptr) {
-                tls->SetDeadline(deadline);
+                tls->SetDeadline(headerDeadline);
             }
             char buffer[8192];
 
@@ -1461,7 +1536,11 @@ bool StartHTTPServer(const Listener::Options& options) {
             }
 
             // Phase 2: read exactly as much body as the (now bounded)
-            // Content-Length declares.
+            // Content-Length declares. The body gets the rest of the
+            // whole-request budget, on the TLS channel too.
+            if (tls != nullptr) {
+                tls->SetDeadline(deadline);
+            }
             if (earlyReject.empty() && headerEnd != std::string::npos) {
                 bool haveContentLength = false;
                 size_t contentLength = 0;
@@ -1528,7 +1607,7 @@ bool StartHTTPServer(const Listener::Options& options) {
             // truncation it is right to treat as an attack.
             tlsChannel.Shutdown();
         }
-        closesocket(clientSocket);
+        CloseServedConnection(clientSocket);
     }
 
     closesocket(listenSocket);

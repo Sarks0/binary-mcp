@@ -652,3 +652,42 @@ def test_listener_policy_additions(tmp_path):
 def test_server_uses_exact_origin_matching():
     source = _MAIN_CPP.read_text(encoding="utf-8")
     assert "Listener::OriginAllowed(g_listener, originHeader)" in source
+
+
+# Follow-up fixes from the PR's own code review
+
+
+def test_tls_channel_gets_the_header_deadline_during_the_header_phase():
+    """The 5 s header budget must bound a TLS peer too, not only plaintext."""
+    source = _MAIN_CPP.read_text(encoding="utf-8")
+    loop = source[source.index("const unsigned long long headerDeadline") :]
+    header_phase = loop[: loop.index("// Phase 2:")]
+    assert "tls->SetDeadline(headerDeadline);" in header_phase
+    assert "tls->SetDeadline(deadline);" not in header_phase
+    body_phase = loop[loop.index("// Phase 2:") :]
+    assert body_phase.index("tls->SetDeadline(deadline);") < body_phase.index("ParseContentLength(")
+
+
+def test_server_never_closes_a_client_connection_first():
+    """An exclusively bound port cannot be re-bound while this side lingers."""
+    code = "\n".join(_code_lines(_MAIN_CPP.read_text(encoding="utf-8")))
+    assert "closesocket(clientSocket)" not in code
+    assert code.count("AbortConnection(clientSocket);") >= 3
+    assert "CloseServedConnection(clientSocket);" in code
+    abort = _extract_function(_MAIN_CPP.read_text(encoding="utf-8"), "static void AbortConnection(")
+    assert "SO_LINGER" in abort and "l_linger = 0" in abort
+
+
+def test_bind_retries_while_the_address_is_in_use():
+    source = _MAIN_CPP.read_text(encoding="utf-8")
+    start = _extract_function(source, "bool StartHTTPServer(")
+    assert "WSAEADDRINUSE" in start
+    assert "BIND_RETRY_MS" in start
+
+
+def test_token_file_writer_explains_a_stale_elevated_file():
+    writer = _extract_function(
+        _PLUGIN_CPP.read_text(encoding="utf-8"), "static void WriteTokenFile("
+    )
+    assert "ERROR_ACCESS_DENIED" in writer
+    assert "elevated prompt" in writer

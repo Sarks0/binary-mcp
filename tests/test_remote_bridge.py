@@ -421,7 +421,7 @@ class TestBridgePassesTlsToRequests:
         assert "verify" not in kwargs
         assert "cert" not in kwargs
         assert set(kwargs) == {"headers", "timeout", "proxies", "allow_redirects"}
-        assert kwargs["proxies"] == {"http": None, "https": None}
+        assert kwargs["proxies"] == {"http": None, "https": None, "all": None}
         assert kwargs["allow_redirects"] is False
 
     def test_post_never_proxies_or_redirects(self):
@@ -430,11 +430,17 @@ class TestBridgePassesTlsToRequests:
         with patch("requests.post", return_value=self._response()) as post:
             bridge._request("/api/status", {"a": 1})
         kwargs = post.call_args.kwargs
-        assert kwargs["proxies"] == {"http": None, "https": None}
+        assert kwargs["proxies"] == {"http": None, "https": None, "all": None}
         assert kwargs["allow_redirects"] is False
 
-    def test_token_is_not_sent_through_http_proxy(self, monkeypatch):
-        """End to end against a real socket: the proxy must see nothing."""
+    @pytest.mark.parametrize("proxy_var", ["HTTP_PROXY", "ALL_PROXY"])
+    def test_token_is_not_sent_through_a_proxy(self, monkeypatch, proxy_var):
+        """End to end against a real socket: the proxy must see nothing.
+
+        ALL_PROXY is tested on its own because nulling only the scheme keys
+        left requests free to fill in "all" from the environment, which
+        routed the loopback request through it anyway.
+        """
         import socket
         import threading
 
@@ -454,9 +460,10 @@ class TestBridgePassesTlsToRequests:
 
         thread = threading.Thread(target=accept, daemon=True)
         thread.start()
-        for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        for name in ("NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy",
+                     "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
             monkeypatch.delenv(name, raising=False)
-        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.getsockname()[1]}")
+        monkeypatch.setenv(proxy_var, f"http://127.0.0.1:{proxy.getsockname()[1]}")
 
         # A port nothing listens on: the direct connection fails, which is
         # the expected outcome -- the point is where the bytes went.

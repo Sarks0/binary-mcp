@@ -6670,8 +6670,27 @@ static void WriteTokenFile(const std::string& token) {
     // above. Remove it first; a failure here is only interesting if the
     // file actually exists. CREATE_NEW then refuses anything that appears
     // in between, rather than writing through it.
-    if (!DeleteFileA(tokenPath) && GetLastError() != ERROR_FILE_NOT_FOUND) {
-        LogError("Could not remove stale token file before recreate: %d", GetLastError());
+    //
+    // A file this session cannot delete is almost always one an ELEVATED
+    // x64dbg left behind when it was killed before pluginStop ran: its
+    // no-write-up High label stops a non-elevated session deleting it, and its
+    // no-read-up label stops a non-elevated bridge reading it. Nothing here can
+    // clear it, so say exactly what it is and how to remove it, instead of a
+    // bare error code followed by a bridge error that blames a running
+    // elevated x64dbg that is not there.
+    bool staleFileBlocks = false;
+    if (!DeleteFileA(tokenPath)) {
+        const DWORD deleteError = GetLastError();
+        if (deleteError == ERROR_ACCESS_DENIED) {
+            staleFileBlocks = true;
+            LogError("Cannot replace %s: it was left by an elevated x64dbg session "
+                     "that did not shut down cleanly, and this session cannot delete "
+                     "it. Remove it from an elevated prompt (del \"%s\") and reload "
+                     "the plugin, or set OBSIDIAN_AUTH_TOKEN on the client.",
+                     tokenPath, tokenPath);
+        } else if (deleteError != ERROR_FILE_NOT_FOUND) {
+            LogError("Could not remove stale token file before recreate: %d", deleteError);
+        }
     }
 
     HANDLE hFile = CreateFileA(
@@ -6691,8 +6710,10 @@ static void WriteTokenFile(const std::string& token) {
     }
 
     if (hFile == INVALID_HANDLE_VALUE) {
-        LogError("Failed to create auth token file: %d (set OBSIDIAN_AUTH_TOKEN on "
-                 "the client instead)", GetLastError());
+        if (!staleFileBlocks) {  // already explained above
+            LogError("Failed to create auth token file: %d (set OBSIDIAN_AUTH_TOKEN on "
+                     "the client instead)", GetLastError());
+        }
         return;
     }
     DWORD bytesWritten = 0;

@@ -12,7 +12,7 @@ Do not edit by hand. Regenerate it in the release PR with
 - Disable `/api/load` unless `obsidian.ini` sets `[api] allow_load_binary=1`
 - Validate `SET_REGISTER` values and `bpx` symbols in the plugin, and refuse `;` or control characters in every handler-built x64dbg command
 - Cap plugin responses at the 1 MiB pipe frame; the server now reads exact lengths with timeouts and resets the pipe on a framing error instead of exiting
-- Stop the bridge sending the bearer token through `HTTP_PROXY`/`HTTPS_PROXY`, and refuse redirects
+- Stop the bridge sending the bearer token through `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, and refuse redirects
 - Bind the listener with `SO_EXCLUSIVEADDRUSE` instead of `SO_REUSEADDR`
 - Make no network requests while checking a client certificate, and use the intermediates the client sends
 - Throttle repeatedly failing remote peers and shorten the header and TLS handshake deadlines; bound pattern scans

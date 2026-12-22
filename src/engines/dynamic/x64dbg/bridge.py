@@ -40,8 +40,11 @@ logger = logging.getLogger(__name__)
 MAX_DUMP_SIZE = 100 * 1024 * 1024
 
 # Passed on every call to the plugin: a per-call None overrides HTTP_PROXY /
-# HTTPS_PROXY from the environment, so the bearer token never goes to a proxy.
-_NO_PROXIES: dict[str, str | None] = {"http": None, "https": None}
+# HTTPS_PROXY / ALL_PROXY from the environment, so the bearer token never goes
+# to a proxy. "all" matters as much as the scheme keys: requests fills any key
+# missing here from the environment, so leaving it out still routed a loopback
+# request (and its Authorization header) through ALL_PROXY.
+_NO_PROXIES: dict[str, str | None] = {"http": None, "https": None, "all": None}
 
 
 # x64dbg command-string structure (audit findings F-9 / F-16)
@@ -757,11 +760,19 @@ class X64DbgBridge(Debugger):
                 # non-elevated process -- including this one. That is the
                 # point of the label, so say how to proceed rather than fail
                 # opaquely.
+                #
+                # Two situations look identical from here: x64dbg is running
+                # elevated now, or an elevated x64dbg was killed earlier and
+                # left its file behind (a later non-elevated plugin cannot
+                # replace it, and says so in the x64dbg log). Name both.
                 raise RuntimeError(
-                    f"Access denied reading {token_file}. x64dbg is probably "
-                    "running elevated, and its token file is readable only by "
-                    "elevated processes. Run this server elevated, or pin a "
-                    f"token in obsidian.ini and set {ENV_OBSIDIAN_TOKEN} here."
+                    f"Access denied reading {token_file}. Either x64dbg is "
+                    "running elevated (its token file is readable only by "
+                    "elevated processes: run this server elevated, or pin a "
+                    f"token in obsidian.ini and set {ENV_OBSIDIAN_TOKEN} here), "
+                    "or the file was left by an elevated x64dbg that did not "
+                    "shut down cleanly: delete it from an elevated prompt and "
+                    "reload the plugin."
                 ) from e
 
             # Verify file permissions (defense-in-depth)

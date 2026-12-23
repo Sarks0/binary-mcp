@@ -3776,12 +3776,33 @@ std::string HandlePatternScan(const std::string& request) {
         }
     }
 
-    // Read memory. The result used to be ignored, so an unreadable range was
-    // scanned as zeroes and reported matches that did not exist.
+    // Read memory a page at a time. DbgMemRead fails for the whole call if any
+    // page in it is unreadable, so a single read either scanned unreadable
+    // pages as zeroes (the original code ignored the result, reporting
+    // matches that did not exist) or refused a range that merely crossed a
+    // guard page or region boundary. Per-page reads keep every readable page
+    // and mark the rest, and a match may not touch an unreadable byte.
     std::vector<unsigned char> buffer(size);
-    if (!DbgMemRead(startAddr, buffer.data(), size)) {
+    const duint PAGE = 0x1000;
+    std::vector<bool> pageReadable;
+    bool anyReadable = false;
+    for (size_t offset = 0; offset < buffer.size();) {
+        const duint here = startAddr + offset;
+        size_t chunk = static_cast<size_t>(PAGE - (here % PAGE));
+        if (chunk > buffer.size() - offset) chunk = buffer.size() - offset;
+        const bool ok = DbgMemRead(here, buffer.data() + offset, chunk);
+        pageReadable.push_back(ok);
+        anyReadable = anyReadable || ok;
+        offset += chunk;
+    }
+    if (!anyReadable) {
         return BuildJsonResponse(false, "\"error\":\"Failed to read memory\"");
     }
+    // Index into pageReadable for a byte offset into buffer.
+    const duint firstPageBase = startAddr - (startAddr % PAGE);
+    const auto readableAt = [&](size_t offset) -> bool {
+        return pageReadable[static_cast<size_t>((startAddr + offset - firstPageBase) / PAGE)];
+    };
 
     // Search for pattern
     std::vector<duint> matches;
@@ -3794,6 +3815,11 @@ std::string HandlePatternScan(const std::string& request) {
     for (size_t i = 0; i + parsedPattern.size() <= buffer.size() && matches.size() < maxMatches; i++) {
         // Cheap reject on the first concrete byte before the full compare.
         if (buffer[i + anchor] != anchorByte) {
+            continue;
+        }
+        // A pattern is at most 256 bytes, so it spans at most two pages:
+        // checking its first and last byte covers every page it touches.
+        if (!readableAt(i) || !readableAt(i + parsedPattern.size() - 1)) {
             continue;
         }
         if ((++fullCompares & 0xFFF) == 0 && GetTickCount64() > budgetEnd) {
@@ -5294,6 +5320,10 @@ static DWORD WINAPI PipeServerThread(LPVOID lpParam) {
     // time an unauthorised peer is turned away.
     bool signalledReady = false;
 
+    // Consecutive ConnectNamedPipe failures on the current instance.
+    int connectFailures = 0;
+    const int MAX_CONNECT_FAILURES = 10;
+
     while (g_running) {
       // Review finding L1: ONE pipe instance per session, created once and
       // re-listened on after every disconnect. The old loop closed the
@@ -5413,15 +5443,36 @@ static DWORD WINAPI PipeServerThread(LPVOID lpParam) {
                 return 1;
             }
         } else if (!connected && error != ERROR_PIPE_CONNECTED) {
+            // Keep the instance and listen on it again. Closing it here (the
+            // previous behaviour) freed the per-session name, and the
+            // recreate with FILE_FLAG_FIRST_PIPE_INSTANCE then failed for
+            // good if anything else had created the name meanwhile -- the
+            // exact gap L1 exists to close. ERROR_NO_DATA (a client that
+            // connected and left before we got here) is the usual cause, and
+            // DisconnectNamedPipe resets the instance for the next client.
+            // A run of failures means the instance is unusable: stop rather
+            // than spin, still without releasing the name to anyone else.
             LogError("ConnectNamedPipe failed: %d", error);
             CloseHandle(overlapped.hEvent);
-            ClosePipeServerHandle();
+            DisconnectNamedPipe(g_pipeServer);
+            if (++connectFailures >= MAX_CONNECT_FAILURES) {
+                LogError("Pipe instance failed to accept a connection %d times in a "
+                         "row; stopping the pipe server", connectFailures);
+                ClosePipeServerHandle();
+                return 1;
+            }
+            if (!AbortableSleep(200)) {
+                ClosePipeServerHandle();
+                return 0;
+            }
             continue;
         } else {
             LogInfo("HTTP server connected to pipe");
         }
 
         CloseHandle(overlapped.hEvent);
+
+        connectFailures = 0;
 
         // F-17: authenticate the peer BEFORE dispatching anything. A rejected
         // client is forcibly disconnected, so a hostile process cannot hold

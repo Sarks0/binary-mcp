@@ -720,11 +720,15 @@ static bool ParseContentLength(const std::string& request, bool& found, size_t& 
 // server at all.
 //
 // So the server no longer closes first:
-//   * a connection it served waits briefly for the client to close (the
-//     response carries Connection: close, so a well-behaved client does so as
-//     soon as it has read it), and only then closes its own end;
-//   * a connection it refuses, or a client that does not close in time, is
-//     reset (SO_LINGER 0), which leaves no TIME_WAIT on this side.
+//   * a connection it served waits for the client to close (the response
+//     carries Connection: close, so a well-behaved client does so as soon as
+//     it has read it), and only then closes its own end. A client that is
+//     still reading when the wait ends gets an ordinary graceful close, never
+//     a reset: a reset discards response bytes the stack has not sent yet,
+//     which on a slow link is the tail of a large reply. Any lingering state
+//     that leaves behind is what the bounded bind retry is for;
+//   * a connection it refuses before serving anything is reset (SO_LINGER 0),
+//     which leaves no TIME_WAIT on this side and has no data to lose.
 
 // Reset the connection: nothing lingers on this side.
 static void AbortConnection(SOCKET sock) {
@@ -737,7 +741,7 @@ static void AbortConnection(SOCKET sock) {
 
 // After a response: let the client close first, bounded so a client that
 // never closes cannot hold the single-threaded server.
-static const unsigned long long CLIENT_CLOSE_WAIT_MS = 1000;
+static const unsigned long long CLIENT_CLOSE_WAIT_MS = 5000;
 
 static void CloseServedConnection(SOCKET sock) {
     int pollTimeout = 100;
@@ -747,15 +751,45 @@ static void CloseServedConnection(SOCKET sock) {
     while (GetTickCount64() < deadline) {
         const int got = recv(sock, discard, sizeof(discard), 0);
         if (got == 0) {
-            // The client closed first, so the lingering state is on its side.
-            closesocket(sock);
-            return;
+            break;  // the client closed first: the lingering state is on its side
         }
         if (got == SOCKET_ERROR && WSAGetLastError() != WSAETIMEDOUT) {
             break;  // reset or other failure: nothing left to wait for
         }
     }
-    AbortConnection(sock);
+    // Graceful in every case (default linger): bytes still queued are sent
+    // before the FIN.
+    closesocket(sock);
+}
+
+// Is something accepting connections on this address right now? Used to tell
+// a port held by another live listener (fail now: waiting will not help) from
+// one held only by a previous instance's closing connections (worth waiting).
+static bool SomethingIsListening(const sockaddr_in& address) {
+    SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == INVALID_SOCKET) {
+        return false;
+    }
+    u_long nonBlocking = 1;
+    ioctlsocket(probe, FIONBIO, &nonBlocking);
+    bool listening = false;
+    if (connect(probe, (const sockaddr*)&address, sizeof(address)) == 0) {
+        listening = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set writable;
+        FD_ZERO(&writable);
+        FD_SET(probe, &writable);
+        fd_set failed;
+        FD_ZERO(&failed);
+        FD_SET(probe, &failed);
+        timeval wait = {0, 500000};
+        if (select(0, nullptr, &writable, &failed, &wait) > 0 &&
+            FD_ISSET(probe, &writable)) {
+            listening = true;
+        }
+    }
+    AbortConnection(probe);
+    return listening;
 }
 
 static bool SendAll(SOCKET sock, const char* data, size_t length) {
@@ -1355,6 +1389,15 @@ bool StartHTTPServer(const Listener::Options& options) {
         if (bindError != WSAEADDRINUSE || GetTickCount64() >= bindGiveUpAt) {
             Log("Failed to bind to %s:%d: %d", options.bind.c_str(), options.port,
                 bindError);
+            closesocket(listenSocket);
+            return false;
+        }
+        // A live listener will still be there in 130 s: fail now, so the
+        // plugin's start-up check sees the exit instead of a server that is
+        // alive but not listening.
+        if (SomethingIsListening(serverAddr)) {
+            Log("Failed to bind to %s:%d: another process is listening on it",
+                options.bind.c_str(), options.port);
             closesocket(listenSocket);
             return false;
         }

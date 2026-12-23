@@ -343,7 +343,10 @@ def test_pattern_scan_is_bounded():
     assert "16 * 1024 * 1024" in handler
     assert "MAX_PATTERN_BYTES = 256" in handler
     assert "budgetEnd" in handler
-    assert "if (!DbgMemRead(startAddr, buffer.data(), size))" in handler
+    # Read page by page: an unreadable page is skipped, never scanned as zeroes
+    # and never allowed to fail the whole range.
+    assert "DbgMemRead(startAddr, buffer.data(), size)" not in handler
+    assert "pageReadable" in handler and "readableAt(i)" in handler
 
 
 # L1: pipe identity
@@ -691,3 +694,30 @@ def test_token_file_writer_explains_a_stale_elevated_file():
     )
     assert "ERROR_ACCESS_DENIED" in writer
     assert "elevated prompt" in writer
+
+
+def test_served_connections_are_never_reset():
+    """A reset discards unsent response bytes; only refusals may use one."""
+    served = _extract_function(
+        _MAIN_CPP.read_text(encoding="utf-8"), "static void CloseServedConnection("
+    )
+    assert "AbortConnection" not in served
+    assert "closesocket(sock);" in served
+
+
+def test_bind_retry_fails_fast_when_a_live_listener_holds_the_port():
+    source = _MAIN_CPP.read_text(encoding="utf-8")
+    start = _extract_function(source, "bool StartHTTPServer(")
+    assert start.index("SomethingIsListening(serverAddr)") < start.index("Sleep(2000)")
+
+
+def test_failed_pipe_connect_keeps_the_instance():
+    """Closing the instance on a connect error would free the session name."""
+    source = _PLUGIN_CPP.read_text(encoding="utf-8")
+    branch = source[source.index("} else if (!connected && error != ERROR_PIPE_CONNECTED) {") :]
+    branch = branch[: branch.index("} else {")]
+    assert "DisconnectNamedPipe(g_pipeServer);" in branch
+    assert branch.index("DisconnectNamedPipe(g_pipeServer);") < branch.index(
+        "ClosePipeServerHandle();"
+    )
+    assert "MAX_CONNECT_FAILURES" in branch

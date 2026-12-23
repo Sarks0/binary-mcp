@@ -721,3 +721,12 @@ def test_failed_pipe_connect_keeps_the_instance():
         "ClosePipeServerHandle();"
     )
     assert "MAX_CONNECT_FAILURES" in branch
+
+
+def test_pattern_scan_refreshes_the_memory_map_before_skipping_pages():
+    """A stale page cache must not silently hide matches in fresh memory."""
+    source = _PLUGIN_CPP.read_text(encoding="utf-8")
+    handler = source[source.index("std::vector<bool> pageReadable;") :]
+    handler = handler[: handler.index("// Search for pattern")]
+    assert "MemUpdateMap()" in handler
+    assert '"unreadable_pages' in source

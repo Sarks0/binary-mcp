@@ -29,6 +29,7 @@
 #include "pluginsdk/bridgemain.h"
 #include "pluginsdk/bridgelist.h"
 #include "pluginsdk/_scriptapi_module.h"
+#include "pluginsdk/_dbgfunctions.h"   // DbgFunctions()->MemUpdateMap
 
 #pragma comment(lib, "advapi32.lib")  // Link Crypto API
 
@@ -3795,6 +3796,32 @@ std::string HandlePatternScan(const std::string& request) {
         anyReadable = anyReadable || ok;
         offset += chunk;
     }
+    // DbgMemRead checks x64dbg's cached memory map, which can lag memory the
+    // debuggee committed moments ago. Before treating any page as unreadable,
+    // refresh the map once and retry the pages that failed, so a scan right
+    // after an allocation or module load does not skip real memory.
+    size_t unreadablePages = 0;
+    for (size_t p = 0; p < pageReadable.size(); p++) {
+        if (!pageReadable[p]) unreadablePages++;
+    }
+    if (unreadablePages > 0) {
+        const DBGFUNCTIONS* functions = DbgFunctions();
+        if (functions != nullptr && functions->MemUpdateMap != nullptr) {
+            functions->MemUpdateMap();
+            size_t page = 0;
+            for (size_t offset = 0; offset < buffer.size(); page++) {
+                const duint here = startAddr + offset;
+                size_t chunk = static_cast<size_t>(PAGE - (here % PAGE));
+                if (chunk > buffer.size() - offset) chunk = buffer.size() - offset;
+                if (!pageReadable[page] && DbgMemRead(here, buffer.data() + offset, chunk)) {
+                    pageReadable[page] = true;
+                    anyReadable = true;
+                    unreadablePages--;
+                }
+                offset += chunk;
+            }
+        }
+    }
     if (!anyReadable) {
         return BuildJsonResponse(false, "\"error\":\"Failed to read memory\"");
     }
@@ -3842,6 +3869,9 @@ std::string HandlePatternScan(const std::string& request) {
     std::stringstream data;
     data << "\"count\":" << matches.size() << ","
          << "\"timed_out\":" << (timedOut ? "true" : "false") << ","
+         // Pages still unreadable after a map refresh: matches there cannot
+         // be reported, and the caller should know the scan was partial.
+         << "\"unreadable_pages\":" << unreadablePages << ","
          << "\"pattern\":\"" << JsonEscape(pattern) << "\","
          << "\"matches\":[";
 

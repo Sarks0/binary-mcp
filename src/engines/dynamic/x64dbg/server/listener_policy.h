@@ -479,7 +479,12 @@ class PeerThrottle {
 public:
     static const size_t CAPACITY = 64;
     static const unsigned MAX_FAILURES = 8;
-    static const unsigned long long WINDOW_MS = 60000;
+    // Longer than MAX_FAILURES connections can take at their slowest: a peer
+    // can hold one for about 30 s (10 s handshake, 15 s request, 5 s close
+    // wait), so 8 of them span up to 240 s. With a 60 s window a peer stalling
+    // 9 s or more per connection never reached the limit, and slow peers are
+    // the ones this exists to stop. A successful request clears the count.
+    static const unsigned long long WINDOW_MS = 300000;
     static const unsigned long long BLOCK_MS = 120000;
 
     bool Allowed(uint32_t addr, unsigned long long nowMs) const {

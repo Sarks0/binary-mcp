@@ -747,7 +747,9 @@ class X64DbgBridge(Debugger):
         if not token_file.exists():
             raise RuntimeError(
                 f"Authentication token file not found: {token_file}\n"
-                "Ensure x64dbg plugin is loaded and running."
+                "Ensure x64dbg plugin is loaded and running. If a token is "
+                "pinned in obsidian.ini, the plugin does not write this file: "
+                f"set {ENV_OBSIDIAN_TOKEN} here to the pinned token."
             )
 
         try:

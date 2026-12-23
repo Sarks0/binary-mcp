@@ -637,6 +637,17 @@ int main() {
     throttle.RecordFailure(remote, now);
     CHECK(!throttle.Allowed(remote, now), "blocked at threshold");
     CHECK(throttle.Allowed(remote, now + Listener::PeerThrottle::BLOCK_MS + 1), "block expires");
+    // Slow peers are the point: one failure per 10 s handshake stall, or per
+    // 30 s worst-case connection, must still reach the limit.
+    for (unsigned long long gap : {10000ull, 30000ull}) {
+        Listener::PeerThrottle slow;
+        unsigned long long t = 1000;
+        for (unsigned i = 0; i < Listener::PeerThrottle::MAX_FAILURES; i++) {
+            t += gap;
+            slow.RecordFailure(remote, t);
+        }
+        CHECK(!slow.Allowed(remote, t), "slow peer blocked");
+    }
     for (unsigned i = 0; i < 50; i++) throttle.RecordFailure(0x7F000001u, now);
     CHECK(throttle.Allowed(0x7F000001u, now), "loopback never throttled");
     for (uint32_t a = 0; a < 1000; a++) throttle.RecordFailure(0x0A000000u + a, now);
@@ -730,3 +741,28 @@ def test_pattern_scan_refreshes_the_memory_map_before_skipping_pages():
     handler = handler[: handler.index("// Search for pattern")]
     assert "MemUpdateMap()" in handler
     assert '"unreadable_pages' in source
+
+
+def test_output_file_handle_does_not_block_readers():
+    """DELETE access on the long-lived handle locks out C-runtime readers."""
+    opener = "\n".join(
+        _code_lines(
+            _extract_function(
+                _PLUGIN_CPP.read_text(encoding="utf-8"), "static FILE* OpenConfinedOutputFile("
+            )
+        )
+    )
+    assert "GENERIC_WRITE | DELETE" not in opener
+    assert opener.count("GENERIC_WRITE, FILE_SHARE_READ") == 2
+    # The clean-up handle deletes only the file this call created.
+    assert opener.index("now.nFileIndexLow == info.nFileIndexLow") < opener.index(
+        "FileDispositionInfo"
+    )
+
+
+def test_authenticated_completion_event_names_the_endpoint():
+    """request.received is dropped past the soft cap; the record must survive it."""
+    source = _MAIN_CPP.read_text(encoding="utf-8")
+    handler = _extract_function(source, "std::string HandleHTTPRequest(const std::string& request) {")
+    branch = handler[handler.index("if (g_requestAuthenticated) {") :]
+    assert '.Str("path", g_authenticatedPath)' in branch[: branch.index("}")]

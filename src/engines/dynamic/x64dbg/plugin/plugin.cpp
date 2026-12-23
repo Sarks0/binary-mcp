@@ -1081,8 +1081,13 @@ static bool FinalPathOf(HANDLE handle, std::string& out, bool directory) {
 // final-component reparse point, and only then checked: its normalised final
 // path must lie under the root's own final path, it must not be a reparse
 // point, and it must have exactly one link. Only after that is it truncated.
-// A file this call created in the wrong place is deleted again through the
-// handle, so a refused open leaves nothing behind.
+// A file this call created in the wrong place is deleted again, so a refused
+// open leaves nothing behind.
+//
+// The handle deliberately does NOT carry DELETE access. A trace keeps it open
+// for as long as it runs, and Windows then refuses every reader that does not
+// pass FILE_SHARE_DELETE -- which includes anything using the C runtime, so
+// nobody could follow the log. The clean-up opens its own short-lived handle.
 static FILE* OpenConfinedOutputFile(const std::string& path, std::string& outError) {
     std::string root;
     if (!GetOutputRoot(root)) {
@@ -1107,11 +1112,11 @@ static FILE* OpenConfinedOutputFile(const std::string& path, std::string& outErr
     }
 
     bool created = false;
-    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                               OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
-        file = CreateFileA(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
+        file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                            CREATE_NEW,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         created = (file != INVALID_HANDLE_VALUE);
@@ -1121,20 +1126,39 @@ static FILE* OpenConfinedOutputFile(const std::string& path, std::string& outErr
         return nullptr;
     }
 
+    BY_HANDLE_FILE_INFORMATION info = {};
+    const bool haveInfo = GetFileInformationByHandle(file, &info) != FALSE;
+
     const auto reject = [&](const char* why) -> FILE* {
-        if (created) {
-            FILE_DISPOSITION_INFO disposition = {};
-            disposition.DeleteFile = TRUE;
-            SetFileInformationByHandle(file, FileDispositionInfo, &disposition,
-                                       sizeof(disposition));
-        }
         CloseHandle(file);
         outError = why;
+        if (!created || !haveInfo) {
+            return nullptr;
+        }
+        // The name may lead somewhere else by now, so delete only if it still
+        // opens the very file created above (same volume and file index).
+        HANDLE doomed = CreateFileA(path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+                                    nullptr);
+        if (doomed == INVALID_HANDLE_VALUE) {
+            return nullptr;
+        }
+        BY_HANDLE_FILE_INFORMATION now = {};
+        if (GetFileInformationByHandle(doomed, &now) &&
+            now.dwVolumeSerialNumber == info.dwVolumeSerialNumber &&
+            now.nFileIndexHigh == info.nFileIndexHigh &&
+            now.nFileIndexLow == info.nFileIndexLow) {
+            FILE_DISPOSITION_INFO disposition = {};
+            disposition.DeleteFile = TRUE;
+            SetFileInformationByHandle(doomed, FileDispositionInfo, &disposition,
+                                       sizeof(disposition));
+        }
+        CloseHandle(doomed);
         return nullptr;
     };
 
-    BY_HANDLE_FILE_INFORMATION info = {};
-    if (!GetFileInformationByHandle(file, &info)) {
+    if (!haveInfo) {
         return reject("Could not inspect the output file");
     }
     if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {

@@ -835,6 +835,12 @@ std::string BuildHTTPResponse(int statusCode, const std::string& statusText,
 // global for the same single-connection reason as g_currentRequestId.
 static bool g_requestAuthenticated = false;
 
+// Method and path of that request, set only once it has authenticated, so its
+// completion event says what was called: request.received also carries them,
+// but is low priority and stops being written past the log's soft cap.
+static std::string g_authenticatedMethod;
+static std::string g_authenticatedPath;
+
 // The body a POST actually carries: exactly Content-Length bytes after the
 // header terminator, or nothing when Content-Length is absent. The accept loop
 // can read past Content-Length (its header-phase recv takes up to 8 KiB), and
@@ -998,6 +1004,8 @@ static std::string HandleHTTPRequestInner(const std::string& request) {
                                 "{\"error\":\"Invalid or missing authentication token\"}");
     }
     g_requestAuthenticated = true;
+    g_authenticatedMethod = method;
+    g_authenticatedPath = path;
 
     // Handle GET /health
     if (method == "GET" && path == "/health") {
@@ -1253,13 +1261,20 @@ std::string HandleHTTPRequest(const std::string& request) {
         status = atoi(response.c_str() + firstSpace + 1);
     }
 
-    ActivityLog::Event("request.completed",
-                       g_requestAuthenticated ? ActivityLog::NORMAL_PRIORITY
-                                              : ActivityLog::LOW_PRIORITY)
-        .Num("id", static_cast<long long>(g_currentRequestId))
-        .Num("status", status)
-        .Num("resp_bytes", static_cast<long long>(response.size()))
-        .Num("ms", static_cast<long long>(ActivityLog::NowMs() - startMs));
+    {
+        // Named, not a temporary, so the fields can be conditional; it is
+        // written when this scope ends.
+        ActivityLog::Event completed("request.completed",
+                                     g_requestAuthenticated ? ActivityLog::NORMAL_PRIORITY
+                                                            : ActivityLog::LOW_PRIORITY);
+        completed.Num("id", static_cast<long long>(g_currentRequestId));
+        if (g_requestAuthenticated) {
+            completed.Str("method", g_authenticatedMethod).Str("path", g_authenticatedPath);
+        }
+        completed.Num("status", status)
+            .Num("resp_bytes", static_cast<long long>(response.size()))
+            .Num("ms", static_cast<long long>(ActivityLog::NowMs() - startMs));
+    }
 
     g_currentRequestId = 0;
     return response;

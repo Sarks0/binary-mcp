@@ -486,6 +486,14 @@ class TestTokenSourcing:
         monkeypatch.setenv(ENV_OBSIDIAN_TOKEN, "env-token")
         assert X64DbgBridge()._read_auth_token() == "env-token"
 
+    def test_missing_token_file_error_mentions_a_pinned_token(self, monkeypatch, tmp_path):
+        """A pinned token is never written to %TEMP%, so say how to supply it."""
+        monkeypatch.delenv(ENV_OBSIDIAN_TOKEN, raising=False)
+        monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+        with pytest.raises(RuntimeError, match="pinned") as excinfo:
+            X64DbgBridge()._read_auth_token()
+        assert ENV_OBSIDIAN_TOKEN in str(excinfo.value)
+
     def test_remote_endpoint_never_reads_the_local_token_file(
         self, monkeypatch, ca_file, tmp_path
     ):

@@ -5129,9 +5129,9 @@ def list_data_types(
             structures = data_types.get("structures", [])
             result += f"### Structures ({len(structures)})\n\n"
 
-            for struct in structures[:50]:  # Limit to 50
-                result += f"- **{struct.get('name')}** ({struct.get('length')} bytes)\n"
-                members = struct.get('members', [])
+            for structure in structures[:50]:  # Limit to 50
+                result += f"- **{structure.get('name')}** ({structure.get('length')} bytes)\n"
+                members = structure.get('members', [])
                 for member in members[:10]:  # Show first 10 members
                     result += f"  - +0x{member.get('offset'):x}: {member.get('name')} ({member.get('datatype')})\n"
                 if len(members) > 10:

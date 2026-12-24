@@ -39,6 +39,13 @@ logger = logging.getLogger(__name__)
 # Security: Maximum size for memory dumps (100MB) to prevent memory exhaustion
 MAX_DUMP_SIZE = 100 * 1024 * 1024
 
+# Passed on every call to the plugin: a per-call None overrides HTTP_PROXY /
+# HTTPS_PROXY / ALL_PROXY from the environment, so the bearer token never goes
+# to a proxy. "all" matters as much as the scheme keys: requests fills any key
+# missing here from the environment, so leaving it out still routed a loopback
+# request (and its Authorization header) through ALL_PROXY.
+_NO_PROXIES: dict[str, str | None] = {"http": None, "https": None, "all": None}
+
 
 # x64dbg command-string structure (audit findings F-9 / F-16)
 #
@@ -740,12 +747,35 @@ class X64DbgBridge(Debugger):
         if not token_file.exists():
             raise RuntimeError(
                 f"Authentication token file not found: {token_file}\n"
-                "Ensure x64dbg plugin is loaded and running."
+                "Ensure x64dbg plugin is loaded and running. If a token is "
+                "pinned in obsidian.ini, the plugin does not write this file: "
+                f"set {ENV_OBSIDIAN_TOKEN} here to the pinned token."
             )
 
         try:
-            with open(token_file) as f:
-                token = f.read().strip()
+            try:
+                with open(token_file) as f:
+                    token = f.read().strip()
+            except PermissionError as e:
+                # The plugin labels the file at x64dbg's integrity level with
+                # no-read-up, so an elevated x64dbg's token cannot be read by a
+                # non-elevated process -- including this one. That is the
+                # point of the label, so say how to proceed rather than fail
+                # opaquely.
+                #
+                # Two situations look identical from here: x64dbg is running
+                # elevated now, or an elevated x64dbg was killed earlier and
+                # left its file behind (a later non-elevated plugin cannot
+                # replace it, and says so in the x64dbg log). Name both.
+                raise RuntimeError(
+                    f"Access denied reading {token_file}. Either x64dbg is "
+                    "running elevated (its token file is readable only by "
+                    "elevated processes: run this server elevated, or pin a "
+                    f"token in obsidian.ini and set {ENV_OBSIDIAN_TOKEN} here), "
+                    "or the file was left by an elevated x64dbg that did not "
+                    "shut down cleanly: delete it from an elevated prompt and "
+                    "reload the plugin."
+                ) from e
 
             # Verify file permissions (defense-in-depth)
             import stat
@@ -839,14 +869,32 @@ class X64DbgBridge(Debugger):
             # _request_kwargs carries verify= (the CA that signs the plugin
             # host's certificate) and cert= (this server's client certificate,
             # when mutual TLS is configured). Empty for a loopback endpoint.
+            #
+            # proxies/allow_redirects (review finding M3): requests honours
+            # HTTP_PROXY/HTTPS_PROXY by default and, with no NO_PROXY, routes
+            # even http://127.0.0.1 through the proxy -- sending the bearer
+            # token, which is code execution on the debugger host, to the proxy
+            # in cleartext. The debugger is never reached through a proxy, so
+            # proxying is switched off per call (a per-call None overrides the
+            # environment). Redirects are refused for the same reason: nothing
+            # legitimate on this API redirects, and a 307 would re-send a
+            # memory write somewhere else.
             if data is None:
                 response = requests.get(
-                    url, headers=headers, timeout=self.timeout, **self._request_kwargs
+                    url, headers=headers, timeout=self.timeout,
+                    proxies=_NO_PROXIES, allow_redirects=False,
+                    **self._request_kwargs,
                 )
             else:
                 response = requests.post(
                     url, json=data, headers=headers, timeout=self.timeout,
+                    proxies=_NO_PROXIES, allow_redirects=False,
                     **self._request_kwargs,
+                )
+            if getattr(response, "is_redirect", False) is True:
+                raise ConnectionError(
+                    f"The x64dbg plugin endpoint {self.base_url} answered with a "
+                    f"redirect ({response.status_code}); refusing to follow it."
                 )
 
             duration_ms = int((time.time() - start_time) * 1000)

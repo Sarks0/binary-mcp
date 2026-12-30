@@ -4,6 +4,14 @@
 Do not edit by hand. Regenerate it in the release PR with
 `make changelog VERSION=vX.Y.Z`. -->
 
+## Unreleased
+
+Notable changes on main since v1.3.0. Dependency-only updates are omitted.
+
+### Features
+
+- Explicit Ghidra project names and a project list, reused for targeted runs and PDB rebuilds ([#41](https://github.com/Sarks0/binary-mcp/pull/41))
+
 ## v1.3.0 - 2026-11-22
 
 ### Changes
